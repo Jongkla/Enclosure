@@ -1,14 +1,24 @@
-import { useMemo, useState } from 'react';
-import { Eye, Download, ShieldAlert, CheckCircle2, ImageOff } from 'lucide-react';
+import { memo, useMemo, useState } from 'react';
+import {
+  Camera,
+  Activity,
+  Eye,
+  Download,
+  ShieldAlert,
+  CheckCircle2,
+  ImageOff,
+} from 'lucide-react';
 import {
   type EnclosureLog,
   type MotionFilter,
   filterEnclosureLogs,
   formatTimestamp,
   getCorrosionStatus,
+  getLogTrigger,
   formatImageSrc,
   buildTelemetryCsv,
   normalizeUnixTimestampMs,
+  isValidResistanceReading,
 } from '../utils/telemetry';
 
 interface TelemetryLogTableProps {
@@ -16,7 +26,10 @@ interface TelemetryLogTableProps {
   onPreviewLog: (log: EnclosureLog) => void;
 }
 
-export function TelemetryLogTable({ logs, onPreviewLog }: TelemetryLogTableProps) {
+export const TelemetryLogTable = memo(function TelemetryLogTable({
+  logs,
+  onPreviewLog,
+}: TelemetryLogTableProps) {
   const [filter, setFilter] = useState<MotionFilter>('all');
 
   const orderedDescending = useMemo(
@@ -31,8 +44,19 @@ export function TelemetryLogTable({ logs, onPreviewLog }: TelemetryLogTableProps
     [orderedDescending, filter]
   );
 
-  const motionCount = useMemo(() => logs.filter((l) => l.motion).length, [logs]);
-  const scheduledCount = logs.length - motionCount;
+  const motionCount = useMemo(
+    () => logs.filter((l) => getLogTrigger(l) === 'motion').length,
+    [logs]
+  );
+  const manualCount = useMemo(
+    () => logs.filter((l) => getLogTrigger(l) === 'manual').length,
+    [logs]
+  );
+  const probeSweepCount = useMemo(
+    () => logs.filter((l) => getLogTrigger(l) === 'probe_sweep').length,
+    [logs]
+  );
+  const scheduledCount = logs.length - motionCount - manualCount - probeSweepCount;
 
   const handleExportCsv = () => {
     const csv = buildTelemetryCsv(filteredLogs);
@@ -70,7 +94,7 @@ export function TelemetryLogTable({ logs, onPreviewLog }: TelemetryLogTableProps
           <div
             role="group"
             aria-label="Filter telemetry logs"
-            className="inline-flex items-center p-1 rounded-lg bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800"
+            className="inline-flex flex-wrap items-center gap-0.5 p-1 rounded-lg bg-slate-100 dark:bg-[#0B0F17] border border-slate-200 dark:border-slate-800"
           >
             <button
               type="button"
@@ -93,6 +117,28 @@ export function TelemetryLogTable({ logs, onPreviewLog }: TelemetryLogTableProps
               }`}
             >
               Motion ({motionCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilter('manual')}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                filter === 'manual'
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              Manual ({manualCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilter('probe_sweep')}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                filter === 'probe_sweep'
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              Probe Sweep ({probeSweepCount})
             </button>
             <button
               type="button"
@@ -144,7 +190,11 @@ export function TelemetryLogTable({ logs, onPreviewLog }: TelemetryLogTableProps
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800/80 text-sm">
               {filteredLogs.map((log) => {
                 const time = formatTimestamp(log.timestamp);
-                const driftStatus = getCorrosionStatus(log.corrosion_drift_pct);
+                const trigger = getLogTrigger(log);
+                const validResistance = isValidResistanceReading(log.resistance_ohms);
+                const driftStatus = validResistance
+                  ? getCorrosionStatus(log.corrosion_drift_pct)
+                  : null;
                 const hasImage = Boolean(formatImageSrc(log.image));
 
                 return (
@@ -159,37 +209,63 @@ export function TelemetryLogTable({ logs, onPreviewLog }: TelemetryLogTableProps
                     <td className="py-3 px-4 whitespace-nowrap">
                       <span
                         className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-xs font-medium border ${
-                          log.motion
-                            ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70'
-                            : 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
+                          trigger === 'manual'
+                            ? 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800/70'
+                            : trigger === 'probe_sweep'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70'
+                              : trigger === 'motion'
+                                ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70'
+                                : 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
                         }`}
                       >
-                        {log.motion ? (
+                        {trigger === 'manual' ? (
+                          <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : trigger === 'probe_sweep' ? (
+                          <Activity className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : trigger === 'motion' ? (
                           <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" />
                         ) : (
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" aria-hidden="true" />
                         )}
-                        <span>{log.motion ? 'Motion Detected' : 'Scheduled Check'}</span>
+                        <span>
+                          {trigger === 'manual'
+                            ? 'Manual Capture'
+                            : trigger === 'probe_sweep'
+                              ? 'Probe Sweep'
+                              : trigger === 'motion'
+                                ? 'Motion Detected'
+                                : 'Scheduled Check'}
+                        </span>
                       </span>
                     </td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums text-xs font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                      {log.resistance_ohms.toFixed(3)} Ω
+                      {validResistance ? (
+                        `${log.resistance_ohms.toFixed(3)} Ω`
+                      ) : (
+                        <span className="text-rose-600 dark:text-rose-400">Open / Invalid</span>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums text-xs whitespace-nowrap">
-                      <span
-                        className={`font-semibold ${
-                          driftStatus.level === 'critical'
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : driftStatus.level === 'warning'
-                              ? 'text-amber-600 dark:text-amber-400'
-                              : 'text-emerald-600 dark:text-emerald-400'
-                        }`}
-                      >
-                        {log.corrosion_drift_pct.toFixed(2)}%
-                      </span>
-                      <span className="ml-1.5 text-slate-400 dark:text-slate-500">
-                        · {driftStatus.label}
-                      </span>
+                      {validResistance && driftStatus ? (
+                        <>
+                          <span
+                            className={`font-semibold ${
+                              driftStatus.level === 'critical'
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : driftStatus.level === 'warning'
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-emerald-600 dark:text-emerald-400'
+                            }`}
+                          >
+                            {log.corrosion_drift_pct.toFixed(2)}%
+                          </span>
+                          <span className="ml-1.5 text-slate-400 dark:text-slate-500">
+                            · {driftStatus.label}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="text-slate-400 dark:text-slate-500">—</span>
+                      )}
                     </td>
                     <td className="py-3 px-5 text-right whitespace-nowrap">
                       {hasImage ? (
@@ -229,4 +305,4 @@ export function TelemetryLogTable({ logs, onPreviewLog }: TelemetryLogTableProps
       </div>
     </section>
   );
-}
+});

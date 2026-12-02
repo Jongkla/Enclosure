@@ -1,15 +1,19 @@
+export type CaptureTrigger = 'motion' | 'manual' | 'probe_sweep' | 'scheduled';
+
 export interface EnclosureLog {
   id: string;
   timestamp: number;
   motion: boolean;
+  trigger?: CaptureTrigger;
   resistance_ohms: number;
   corrosion_drift_pct: number;
   image: string;
 }
 
 export type CorrosionSeverity = 'normal' | 'warning' | 'critical';
-export type ConnectionStatus = 'online' | 'waiting';
-export type MotionFilter = 'all' | 'motion' | 'scheduled';
+export type ConnectionStatus = 'online' | 'offline' | 'waiting';
+export type MotionFilter = 'all' | 'motion' | 'manual' | 'probe_sweep' | 'scheduled';
+export type RemoteCommandKey = 'capture_now' | 'read_sensor_now';
 
 export interface DeviceControlState {
   flash: boolean;
@@ -18,10 +22,12 @@ export interface DeviceControlState {
 }
 
 export interface LiveStatusData {
-  resistance_ohms: number;
+  resistance_ohms: number | null;
   baseline_ohms: number | null;
-  corrosion_drift_pct: number;
+  corrosion_drift_pct: number | null;
   probe_connected: boolean;
+  motion: boolean;
+  device_online: boolean;
   timestamp: number;
 }
 
@@ -32,6 +38,8 @@ export const DEFAULT_DEVICE_CONTROL: DeviceControlState = {
 };
 
 export const BASELINE_SAMPLE_TARGET = 5;
+export const ESP32_HEARTBEAT_TIMEOUT_SEC = 35;
+export const COMMAND_TIMEOUT_MS = 20000;
 
 export interface CorrosionStatusInfo {
   level: CorrosionSeverity;
@@ -50,12 +58,15 @@ export function parseBaselineOhms(raw: unknown): number | null {
   return value;
 }
 
+export function isValidResistanceReading(resistance: number | null | undefined): resistance is number {
+  return typeof resistance === 'number' && Number.isFinite(resistance) && resistance > 0;
+}
+
 export function isValidCalibrationReading(liveStatus: LiveStatusData | null): boolean {
   return Boolean(
     liveStatus &&
       liveStatus.probe_connected &&
-      Number.isFinite(liveStatus.resistance_ohms) &&
-      liveStatus.resistance_ohms > 0
+      isValidResistanceReading(liveStatus.resistance_ohms)
   );
 }
 
@@ -68,31 +79,132 @@ export function computeAverageResistance(samples: number[]): number | null {
   return Number((sum / valid.length).toFixed(4));
 }
 
+export type CalibrationStatus = 'idle' | 'collecting' | 'saving' | 'success' | 'error';
+
+export interface CalibrationCollectorState {
+  initialTimestamp: number;
+  timestamps: number[];
+  samples: number[];
+}
+
+export type SampleCollectionOutcome =
+  | 'collected'
+  | 'completed'
+  | 'ignored_invalid'
+  | 'ignored_duplicate'
+  | 'already_full';
+
+export function createCalibrationCollector(initialTimestamp = 0): CalibrationCollectorState {
+  return {
+    initialTimestamp:
+      Number.isFinite(initialTimestamp) && initialTimestamp > 0 ? initialTimestamp : 0,
+    timestamps: [],
+    samples: [],
+  };
+}
+
+export function tryCollectCalibrationSample(
+  collector: CalibrationCollectorState,
+  liveStatus: LiveStatusData | null,
+  targetCount = BASELINE_SAMPLE_TARGET
+): {
+  next: CalibrationCollectorState;
+  outcome: SampleCollectionOutcome;
+  averageOhms: number | null;
+} {
+  if (collector.samples.length >= targetCount) {
+    return {
+      next: collector,
+      outcome: 'already_full',
+      averageOhms: computeAverageResistance(collector.samples),
+    };
+  }
+
+  if (
+    !liveStatus ||
+    !liveStatus.probe_connected ||
+    !isValidResistanceReading(liveStatus.resistance_ohms) ||
+    !Number.isFinite(liveStatus.timestamp) ||
+    liveStatus.timestamp <= 0
+  ) {
+    return { next: collector, outcome: 'ignored_invalid', averageOhms: null };
+  }
+
+  if (
+    (collector.initialTimestamp > 0 && liveStatus.timestamp === collector.initialTimestamp) ||
+    collector.timestamps.includes(liveStatus.timestamp)
+  ) {
+    return { next: collector, outcome: 'ignored_duplicate', averageOhms: null };
+  }
+
+  const nextTimestamps = [...collector.timestamps, liveStatus.timestamp];
+  const nextSamples = [...collector.samples, liveStatus.resistance_ohms];
+  const next: CalibrationCollectorState = {
+    initialTimestamp: collector.initialTimestamp,
+    timestamps: nextTimestamps,
+    samples: nextSamples,
+  };
+
+  if (nextSamples.length >= targetCount) {
+    return {
+      next,
+      outcome: 'completed',
+      averageOhms: computeAverageResistance(nextSamples),
+    };
+  }
+
+  return { next, outcome: 'collected', averageOhms: null };
+}
+
 export function parseLiveStatus(raw: unknown): LiveStatusData | null {
   if (!raw || typeof raw !== 'object') {
     return null;
   }
   const obj = raw as Record<string, unknown>;
-  const resistance = Number(obj.resistance_ohms);
-  const drift = Number(obj.corrosion_drift_pct);
+  const resistance = obj.resistance_ohms === null ? NaN : Number(obj.resistance_ohms);
+  const drift = obj.corrosion_drift_pct === null ? NaN : Number(obj.corrosion_drift_pct);
   const timestamp = Number(obj.timestamp);
   const probeConnected =
     obj.probe_connected === undefined ? true : Boolean(obj.probe_connected);
+  const deviceOnline =
+    obj.device_online === undefined ? true : Boolean(obj.device_online);
+  const motion = Boolean(obj.motion);
 
   const parsedBaseline = parseBaselineOhms(obj.baseline_ohms);
-  const parsedResistance = Number.isFinite(resistance) ? resistance : 0;
-  const hasExplicitDrift = obj.corrosion_drift_pct !== undefined && Number.isFinite(drift);
-  const resolvedDrift = hasExplicitDrift
-    ? Math.max(0, drift)
-    : calculateCorrosionDriftPct(parsedResistance, parsedBaseline, 0);
+  // Never report 0 or invalid resistance as a valid reading when probe is disconnected
+  const parsedResistance =
+    probeConnected && Number.isFinite(resistance) && resistance > 0 ? resistance : null;
+
+  let resolvedDrift: number | null = null;
+  if (probeConnected && parsedResistance !== null) {
+    if (obj.corrosion_drift_pct !== undefined && obj.corrosion_drift_pct !== null && Number.isFinite(drift)) {
+      resolvedDrift = Math.max(0, drift);
+    } else if (parsedBaseline !== null) {
+      resolvedDrift = calculateCorrosionDriftPct(parsedResistance, parsedBaseline, 0);
+    }
+  }
 
   return {
     resistance_ohms: parsedResistance,
     baseline_ohms: parsedBaseline,
     corrosion_drift_pct: resolvedDrift,
     probe_connected: probeConnected,
+    motion,
+    device_online: deviceOnline,
     timestamp: Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0,
   };
+}
+
+export function isEsp32DeviceOnline(
+  liveStatus: LiveStatusData | null,
+  nowSec: number,
+  timeoutSec = ESP32_HEARTBEAT_TIMEOUT_SEC
+): boolean {
+  if (!liveStatus || !liveStatus.device_online || liveStatus.timestamp <= 0) {
+    return false;
+  }
+  const tsSec = normalizeUnixTimestampMs(liveStatus.timestamp) / 1000;
+  return nowSec - tsSec <= timeoutSec;
 }
 
 export function parseDeviceControl(raw: unknown): DeviceControlState {
@@ -116,7 +228,8 @@ export function calculateCorrosionDriftPct(
     baselineOhms !== null &&
     Number.isFinite(baselineOhms) &&
     baselineOhms > 0 &&
-    Number.isFinite(currentResistance)
+    Number.isFinite(currentResistance) &&
+    currentResistance > 0
   ) {
     const rawDrift = ((currentResistance - baselineOhms) / baselineOhms) * 100;
     return Math.max(0, rawDrift);
@@ -128,14 +241,26 @@ export function applyBaselineToLogs(
   logs: EnclosureLog[],
   baselineOhms: number | null
 ): EnclosureLog[] {
-  return logs.map((entry) => ({
-    ...entry,
-    corrosion_drift_pct: calculateCorrosionDriftPct(
-      entry.resistance_ohms,
-      baselineOhms,
-      entry.corrosion_drift_pct
-    ),
-  }));
+  if (baselineOhms === null) {
+    return logs;
+  }
+  return logs.map((entry) => {
+    if (!isValidResistanceReading(entry.resistance_ohms)) {
+      return entry;
+    }
+    return {
+      ...entry,
+      corrosion_drift_pct: calculateCorrosionDriftPct(
+        entry.resistance_ohms,
+        baselineOhms,
+        entry.corrosion_drift_pct
+      ),
+    };
+  });
+}
+
+export function getValidHistoricalLogs(logs: EnclosureLog[]): EnclosureLog[] {
+  return logs.filter((entry) => isValidResistanceReading(entry.resistance_ohms));
 }
 
 export interface FormattedTimestamp {
@@ -184,25 +309,27 @@ export function formatTimestamp(timestamp: number): FormattedTimestamp {
 }
 
 export function getCorrosionStatus(driftPct: number): CorrosionStatusInfo {
-  const value = Number.isFinite(driftPct) ? driftPct : 0;
+  const value = Number.isFinite(driftPct) ? Math.max(0, driftPct) : 0;
   if (value > 5) {
     return {
       level: 'critical',
       label: 'Critical',
-      description: 'Drift exceeds 5.0% threshold — inspect copper ER probe',
+      description:
+        'Above 5.00% — significant cumulative metal thinning and elevated failure risk',
     };
   }
-  if (value >= 2.5) {
+  if (value >= 2) {
     return {
       level: 'warning',
-      label: 'Warning',
-      description: 'Elevated oxidation rate — schedule inspection',
+      label: 'Early-to-Moderate Corrosion',
+      description:
+        '2.00%–5.00% — surface oxidation detected; schedule preventive maintenance',
     };
   }
   return {
     level: 'normal',
     label: 'Normal',
-    description: 'Nominal copper ER probe baseline',
+    description: 'Below 2.00% — baseline resistance stability',
   };
 }
 
@@ -242,23 +369,37 @@ export function parseEnclosureSnapshot(
     }
     const item = rawItem as Record<string, unknown>;
     const timestamp = Number(item.timestamp);
-    const resistance = Number(item.resistance_ohms);
-    const drift = Number(item.corrosion_drift_pct);
+    const resistance = item.resistance_ohms === null ? NaN : Number(item.resistance_ohms);
+    const drift = item.corrosion_drift_pct === null ? NaN : Number(item.corrosion_drift_pct);
 
     if (!Number.isFinite(timestamp) || timestamp <= 0) {
       continue;
     }
 
+    const rawTrigger = item.trigger;
+    const motion = Boolean(item.motion);
+    const trigger: CaptureTrigger =
+      rawTrigger === 'manual' ||
+      rawTrigger === 'probe_sweep' ||
+      rawTrigger === 'motion' ||
+      rawTrigger === 'scheduled'
+        ? rawTrigger
+        : motion
+          ? 'motion'
+          : 'scheduled';
+
     entries.push({
       id,
       timestamp,
-      motion: Boolean(item.motion),
-      resistance_ohms: Number.isFinite(resistance) ? resistance : 0,
+      motion,
+      trigger,
+      resistance_ohms: Number.isFinite(resistance) && resistance > 0 ? resistance : 0,
       corrosion_drift_pct: Number.isFinite(drift) ? Math.max(0, drift) : 0,
       image: typeof item.image === 'string' ? item.image : '',
     });
   }
 
+  // Sort descending by timestamp so newest entry is ALWAYS at index 0
   entries.sort(
     (a, b) => normalizeUnixTimestampMs(b.timestamp) - normalizeUnixTimestampMs(a.timestamp)
   );
@@ -268,25 +409,156 @@ export function parseEnclosureSnapshot(
   return entries;
 }
 
+export function getLogTrigger(
+  log: EnclosureLog,
+  manualIds?: ReadonlySet<string>,
+  probeSweepIds?: ReadonlySet<string>
+): CaptureTrigger {
+  if (log.trigger === 'manual' || manualIds?.has(log.id)) {
+    return 'manual';
+  }
+  if (log.trigger === 'probe_sweep' || probeSweepIds?.has(log.id)) {
+    return 'probe_sweep';
+  }
+  if (log.motion || log.trigger === 'motion') {
+    return 'motion';
+  }
+  return 'scheduled';
+}
+
 export function filterEnclosureLogs(
   logs: EnclosureLog[],
-  filter: MotionFilter
+  filter: MotionFilter,
+  manualIds?: ReadonlySet<string>,
+  probeSweepIds?: ReadonlySet<string>
 ): EnclosureLog[] {
   if (filter === 'motion') {
-    return logs.filter((entry) => entry.motion);
+    return logs.filter((entry) => getLogTrigger(entry, manualIds, probeSweepIds) === 'motion');
+  }
+  if (filter === 'manual') {
+    return logs.filter((entry) => getLogTrigger(entry, manualIds, probeSweepIds) === 'manual');
+  }
+  if (filter === 'probe_sweep') {
+    return logs.filter(
+      (entry) => getLogTrigger(entry, manualIds, probeSweepIds) === 'probe_sweep'
+    );
   }
   if (filter === 'scheduled') {
-    return logs.filter((entry) => !entry.motion);
+    return logs.filter(
+      (entry) => getLogTrigger(entry, manualIds, probeSweepIds) === 'scheduled'
+    );
   }
   return logs;
 }
 
-export function buildTelemetryCsv(logs: EnclosureLog[]): string {
+export function findManualCaptureMatch(
+  logs: EnclosureLog[],
+  baselineIds: ReadonlySet<string>,
+  startedAtSec = 0
+): EnclosureLog | null {
+  const candidates = logs.filter((entry) => {
+    if (baselineIds.has(entry.id)) {
+      return false;
+    }
+    if (entry.trigger === 'probe_sweep') {
+      return false;
+    }
+    if (startedAtSec > 0) {
+      const entrySec = normalizeUnixTimestampMs(entry.timestamp) / 1000;
+      // Allow 5s clock skew between browser and ESP32 NTP
+      if (entrySec > 0 && entrySec < startedAtSec - 5) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  // Prefer non-motion capture with image, then any non-motion entry, then any new entry with image
+  return (
+    candidates.find((entry) => !entry.motion && Boolean(formatImageSrc(entry.image))) ??
+    candidates.find((entry) => !entry.motion) ??
+    candidates.find((entry) => Boolean(formatImageSrc(entry.image))) ??
+    candidates[0]
+  );
+}
+
+export interface TelemetryLogWritePayload {
+  timestamp: number;
+  motion: boolean;
+  trigger: CaptureTrigger;
+  resistance_ohms: number;
+  corrosion_drift_pct: number;
+  image: string;
+}
+
+export function buildCommandLogPayload(
+  trigger: 'manual' | 'probe_sweep',
+  liveStatus: LiveStatusData | null,
+  baselineOhms: number | null,
+  nowSec = Math.floor(Date.now() / 1000)
+): TelemetryLogWritePayload {
+  const validLiveResistance =
+    liveStatus &&
+    liveStatus.probe_connected &&
+    isValidResistanceReading(liveStatus.resistance_ohms)
+      ? Number(liveStatus.resistance_ohms.toFixed(4))
+      : 0;
+
+  const effectiveBaseline = baselineOhms ?? liveStatus?.baseline_ohms ?? null;
+  let driftPct = 0;
+  if (validLiveResistance > 0 && liveStatus) {
+    if (liveStatus.corrosion_drift_pct !== null) {
+      driftPct = Number(Math.max(0, liveStatus.corrosion_drift_pct).toFixed(2));
+    } else if (effectiveBaseline !== null && effectiveBaseline > 0) {
+      driftPct = Number(
+        calculateCorrosionDriftPct(validLiveResistance, effectiveBaseline, 0).toFixed(2)
+      );
+    }
+  }
+
+  const liveTsSec =
+    liveStatus && liveStatus.timestamp > 0
+      ? Math.floor(normalizeUnixTimestampMs(liveStatus.timestamp) / 1000)
+      : 0;
+  const timestamp = liveTsSec > 0 ? Math.max(nowSec, liveTsSec) : nowSec;
+
+  return {
+    timestamp,
+    motion: false,
+    trigger,
+    resistance_ohms: validLiveResistance,
+    corrosion_drift_pct: driftPct,
+    image: '',
+  };
+}
+
+export function formatTriggerLabel(trigger: CaptureTrigger): string {
+  switch (trigger) {
+    case 'manual':
+      return 'Manual Capture';
+    case 'probe_sweep':
+      return 'Probe Sweep';
+    case 'motion':
+      return 'Motion Detected';
+    default:
+      return 'Scheduled Check';
+  }
+}
+
+export function buildTelemetryCsv(
+  logs: EnclosureLog[],
+  manualIds?: ReadonlySet<string>,
+  probeSweepIds?: ReadonlySet<string>
+): string {
   const header = [
     'Entry ID',
     'Timestamp (Unix)',
     'Formatted Time',
-    'Motion Trigger (RCWL-0516)',
+    'Capture Trigger',
     'Resistance (Ohms)',
     'Corrosion Drift (%)',
     'Has Image',
@@ -294,13 +566,17 @@ export function buildTelemetryCsv(logs: EnclosureLog[]): string {
 
   const rows = logs.map((log) => {
     const formatted = formatTimestamp(log.timestamp).full;
-    const triggerLabel = log.motion ? 'Motion Detected' : 'Scheduled Check';
+    const trigger = getLogTrigger(log, manualIds, probeSweepIds);
+    const triggerLabel = formatTriggerLabel(trigger);
+    const resistanceLabel = isValidResistanceReading(log.resistance_ohms)
+      ? log.resistance_ohms.toFixed(4)
+      : 'INVALID';
     return [
       `"${log.id}"`,
       log.timestamp,
       `"${formatted}"`,
       `"${triggerLabel}"`,
-      log.resistance_ohms.toFixed(4),
+      resistanceLabel,
       log.corrosion_drift_pct.toFixed(2),
       log.image.trim().length > 0 ? 'Yes' : 'No',
     ].join(',');
@@ -310,7 +586,7 @@ export function buildTelemetryCsv(logs: EnclosureLog[]): string {
 }
 
 export function createSampleLogs(): EnclosureLog[] {
-  const baseTimestamp = 1733184000; // Dec 2024 Unix seconds
+  const baseTimestamp = 1733184000;
   const sampleOffsets: Array<{
     deltaSec: number;
     motion: boolean;
@@ -358,23 +634,31 @@ export function createSampleLogs(): EnclosureLog[] {
 
 export function createSimulatedEntry(
   previousLogs: EnclosureLog[],
-  motion: boolean
+  motion: boolean,
+  trigger?: CaptureTrigger
 ): EnclosureLog {
   const latest = previousLogs.reduce<EnclosureLog | null>(
     (newest, item) => (!newest || item.timestamp > newest.timestamp ? item : newest),
     null
   );
   const nextTimestamp = latest ? latest.timestamp + 1800 : 1733220000;
-  const baseResistance = latest ? latest.resistance_ohms : 1.0;
+  const baseResistance = latest && latest.resistance_ohms > 0 ? latest.resistance_ohms : 1.0;
   const nextResistance = Number((baseResistance + (motion ? 0.004 : 0.002)).toFixed(3));
   const nextDrift = Math.max(0, Number(((nextResistance - 1.0) * 100).toFixed(2)));
+  const resolvedTrigger: CaptureTrigger = trigger ?? (motion ? 'motion' : 'scheduled');
 
   return {
-    id: `sim-${nextTimestamp}`,
+    id: `${resolvedTrigger === 'probe_sweep' ? 'sweep' : resolvedTrigger === 'manual' ? 'manual' : 'sim'}-${nextTimestamp}`,
     timestamp: nextTimestamp,
     motion,
+    trigger: resolvedTrigger,
     resistance_ohms: nextResistance,
     corrosion_drift_pct: nextDrift,
-    image: motion ? SAMPLE_INTRUSION_IMAGE : SAMPLE_CLEAN_IMAGE,
+    image:
+      resolvedTrigger === 'probe_sweep'
+        ? ''
+        : motion
+          ? SAMPLE_INTRUSION_IMAGE
+          : SAMPLE_CLEAN_IMAGE,
   };
 }

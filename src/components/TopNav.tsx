@@ -1,14 +1,44 @@
 import { Sun, Moon } from 'lucide-react';
-import type { ConnectionStatus } from '../utils/telemetry';
+import { type ConnectionStatus, formatTimestamp } from '../utils/telemetry';
 
 interface TopNavProps {
   connectionStatus: ConnectionStatus;
+  lastHeartbeatSec?: number | null;
   isDark: boolean;
   onToggleTheme: () => void;
 }
 
-export function TopNav({ connectionStatus, isDark, onToggleTheme }: TopNavProps) {
+export function TopNav({
+  connectionStatus,
+  lastHeartbeatSec,
+  isDark,
+  onToggleTheme,
+}: TopNavProps) {
   const isOnline = connectionStatus === 'online';
+  const isOffline = connectionStatus === 'offline';
+
+  const statusClasses = isOnline
+    ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70'
+    : isOffline
+      ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/70'
+      : 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/70';
+
+  const dotClass = isOnline
+    ? 'bg-emerald-500'
+    : isOffline
+      ? 'bg-rose-500'
+      : 'bg-amber-500';
+
+  const statusText = isOnline
+    ? 'ESP32 Online'
+    : isOffline
+      ? 'ESP32 Offline'
+      : 'Waiting for Data';
+
+  const heartbeatTitle =
+    lastHeartbeatSec && lastHeartbeatSec > 0
+      ? `Last ESP32 heartbeat: ${formatTimestamp(lastHeartbeatSec).full}`
+      : 'Awaiting live heartbeat from /live_status';
 
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0B0F17]/95 backdrop-blur-sm">
@@ -54,20 +84,12 @@ export function TopNav({ connectionStatus, isDark, onToggleTheme }: TopNavProps)
           <div
             role="status"
             aria-live="polite"
+            title={heartbeatTitle}
             data-testid="connection-status-badge"
-            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-md text-xs font-medium border whitespace-nowrap shrink-0 ${
-              isOnline
-                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70'
-                : 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/70'
-            }`}
+            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-md text-xs font-medium border whitespace-nowrap shrink-0 ${statusClasses}`}
           >
-            <span
-              aria-hidden="true"
-              className={`w-2 h-2 rounded-full ${
-                isOnline ? 'bg-emerald-500' : 'bg-amber-500'
-              }`}
-            />
-            <span>{isOnline ? 'Online' : 'Waiting for Data'}</span>
+            <span aria-hidden="true" className={`w-2 h-2 rounded-full ${dotClass}`} />
+            <span>{statusText}</span>
           </div>
 
           <button

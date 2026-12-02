@@ -1,0 +1,49 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "enclosure_logs": {
+      ".read": true,
+      ".indexOn": ["timestamp"],
+      "$logId": {
+        ".write": "!data.exists() && newData.exists()",
+        ".validate": "newData.hasChildren(['timestamp', 'motion', 'resistance_ohms', 'corrosion_drift_pct', 'image']) && newData.child('timestamp').isNumber() && newData.child('timestamp').val() > 1700000000 && newData.child('motion').isBoolean() && newData.child('resistance_ohms').isNumber() && newData.child('resistance_ohms').val() >= 0 && newData.child('corrosion_drift_pct').isNumber() && newData.child('corrosion_drift_pct').val() >= 0 && newData.child('image').isString() && newData.child('image').val().length <= 500000",
+        "trigger": {
+          ".write": true,
+          ".validate": "newData.isString() && (newData.val() === 'manual' || newData.val() === 'probe_sweep' || newData.val() === 'motion' || newData.val() === 'scheduled')"
+        }
+      }
+    },
+    "live_status": {
+      ".read": true,
+      ".write": true,
+      ".validate": "newData.hasChildren(['timestamp', 'probe_connected', 'motion', 'device_online']) && newData.child('timestamp').isNumber() && newData.child('timestamp').val() > 1700000000 && newData.child('probe_connected').isBoolean() && newData.child('motion').isBoolean() && newData.child('device_online').isBoolean() && (!newData.child('resistance_ohms').exists() || (newData.child('resistance_ohms').isNumber() && newData.child('resistance_ohms').val() >= 0)) && (!newData.child('baseline_ohms').exists() || (newData.child('baseline_ohms').isNumber() && newData.child('baseline_ohms').val() > 0)) && (!newData.child('corrosion_drift_pct').exists() || (newData.child('corrosion_drift_pct').isNumber() && newData.child('corrosion_drift_pct').val() >= 0))"
+    },
+    "device_control": {
+      ".read": true,
+      ".write": true,
+      "flash": {
+        ".validate": "newData.isBoolean()"
+      },
+      "capture_now": {
+        ".validate": "newData.isBoolean()"
+      },
+      "read_sensor_now": {
+        ".validate": "newData.isBoolean()"
+      },
+      "$other": {
+        ".validate": false
+      }
+    },
+    "device_config": {
+      ".read": true,
+      "baseline_ohms": {
+        ".write": true,
+        ".validate": "newData.isNumber() && newData.val() > 0 && newData.val() <= 1000"
+      },
+      "$other": {
+        ".validate": false
+      }
+    }
+  }
+}

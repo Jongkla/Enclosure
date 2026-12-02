@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
-import { X, CameraOff, ShieldAlert, CheckCircle2 } from 'lucide-react';
+import { X, Camera, CameraOff, ShieldAlert, CheckCircle2, Activity } from 'lucide-react';
 import {
   type EnclosureLog,
   formatImageSrc,
   formatTimestamp,
   getCorrosionStatus,
+  getLogTrigger,
 } from '../utils/telemetry';
 
 interface CapturePreviewModalProps {
@@ -36,6 +37,7 @@ export function CapturePreviewModal({ log, onClose }: CapturePreviewModalProps) 
   }
 
   const time = formatTimestamp(log.timestamp);
+  const trigger = getLogTrigger(log);
   const corrosion = getCorrosionStatus(log.corrosion_drift_pct);
   const showImage = Boolean(imageSrc && !imageFailed);
 
@@ -99,21 +101,37 @@ export function CapturePreviewModal({ log, onClose }: CapturePreviewModalProps) 
 
           <dl className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-3 border-t border-slate-200 dark:border-slate-800 text-xs">
             <div>
-              <dt className="text-slate-500 dark:text-slate-400">Motion Trigger (RCWL-0516)</dt>
+              <dt className="text-slate-500 dark:text-slate-400">Capture Trigger</dt>
               <dd className="mt-1.5">
                 <span
                   className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md font-medium border ${
-                    log.motion
-                      ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70'
-                      : 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70'
+                    trigger === 'manual'
+                      ? 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800/70'
+                      : trigger === 'probe_sweep'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70'
+                        : trigger === 'motion'
+                          ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70'
+                          : 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70'
                   }`}
                 >
-                  {log.motion ? (
+                  {trigger === 'manual' ? (
+                    <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : trigger === 'probe_sweep' ? (
+                    <Activity className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : trigger === 'motion' ? (
                     <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" />
                   ) : (
                     <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
                   )}
-                  <span>{log.motion ? 'Motion Detected' : 'Scheduled Check'}</span>
+                  <span>
+                    {trigger === 'manual'
+                      ? 'Manual Capture'
+                      : trigger === 'probe_sweep'
+                        ? 'Probe Sweep'
+                        : trigger === 'motion'
+                          ? 'Motion Detected'
+                          : 'Scheduled Check'}
+                  </span>
                 </span>
               </dd>
             </div>

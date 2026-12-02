@@ -9,29 +9,65 @@ import {
   limitToLast,
   set,
   update,
+  push,
 } from './firebase.js';
 import {
   type EnclosureLog,
   type ConnectionStatus,
   type DeviceControlState,
   type LiveStatusData,
-  DEFAULT_DEVICE_CONTROL,
+  type RemoteCommandKey,
+  type CalibrationStatus,
+  type CalibrationCollectorState,
   BASELINE_SAMPLE_TARGET,
+  COMMAND_TIMEOUT_MS,
+  DEFAULT_DEVICE_CONTROL,
+  ESP32_HEARTBEAT_TIMEOUT_SEC,
   parseEnclosureSnapshot,
   parseBaselineOhms,
   parseDeviceControl,
-  isValidCalibrationReading,
-  computeAverageResistance,
-  applyBaselineToLogs,
+  isEsp32DeviceOnline,
+  formatTimestamp,
+  formatImageSrc,
   createSampleLogs,
   createSimulatedEntry,
+  createCalibrationCollector,
+  tryCollectCalibrationSample,
+  getLogTrigger,
+  findManualCaptureMatch,
+  buildCommandLogPayload,
 } from './utils/telemetry';
 import { TopNav } from './components/TopNav';
 import { LatestCaptureCard } from './components/LatestCaptureCard';
-import { CorrosionMonitor } from './components/CorrosionMonitor';
-import { RemoteControlPanel } from './components/RemoteControlPanel';
+import { CorrosionMonitor, type CalibrationNotice } from './components/CorrosionMonitor';
+import { RemoteControlPanel, type CommandFeedback } from './components/RemoteControlPanel';
 import { TelemetryLogTable } from './components/TelemetryLogTable';
 import { CapturePreviewModal } from './components/CapturePreviewModal';
+
+const COMMAND_LABELS: Record<RemoteCommandKey, string> = {
+  capture_now: 'Manual Capture',
+  read_sensor_now: 'Probe Sweep',
+};
+
+const MANUAL_CAPTURE_STORAGE_KEY = 'enclosureguard_manual_capture_ids';
+const PROBE_SWEEP_STORAGE_KEY = 'enclosureguard_probe_sweep_ids';
+const MANUAL_CAPTURE_SYNC_GRACE_MS = 12000;
+const PROBE_SWEEP_SYNC_DELAY_MS = 350;
+
+function loadStoredIds(storageKey: string): string[] {
+  if (typeof window === 'undefined') {
+    return [];
+  }
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is string => typeof id === 'string' && id.length > 0).slice(-100);
+  } catch {
+    return [];
+  }
+}
 
 export default function App() {
   const [isDark, setIsDark] = useState(true);
@@ -41,30 +77,118 @@ export default function App() {
   const [baselineOhms, setBaselineOhms] = useState<number | null>(() =>
     isFirebaseConfigured ? null : 1.0
   );
-  const [baselineLoaded, setBaselineLoaded] = useState(!isFirebaseConfigured);
-  const [isSavingBaseline, setIsSavingBaseline] = useState(false);
-  const [calibrationSamples, setCalibrationSamples] = useState<number[]>([]);
-  const [isManualCalibrating, setIsManualCalibrating] = useState(false);
 
   const [deviceControl, setDeviceControl] = useState<DeviceControlState>({
     ...DEFAULT_DEVICE_CONTROL,
   });
   const [liveStatus, setLiveStatus] = useState<LiveStatusData | null>(null);
   const [isUpdatingFlash, setIsUpdatingFlash] = useState(false);
+  const [commandFeedback, setCommandFeedback] = useState<CommandFeedback | null>(null);
+  const [timedOutCommand, setTimedOutCommand] = useState<RemoteCommandKey | null>(null);
 
-  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('waiting');
+  const [calibrationStatus, setCalibrationStatus] = useState<CalibrationStatus>('idle');
+  const [calibrationProgress, setCalibrationProgress] = useState(0);
+  const [calibrationMessage, setCalibrationMessage] = useState<string | null>(null);
+  const [calibrationNotice, setCalibrationNotice] = useState<CalibrationNotice | null>(null);
+
+  const [firebaseConnected, setFirebaseConnected] = useState(false);
   const [firebaseError, setFirebaseError] = useState<string | null>(null);
   const [selectedLog, setSelectedLog] = useState<EnclosureLog | null>(null);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const [manualCaptureIds, setManualCaptureIds] = useState<string[]>(() =>
+    loadStoredIds(MANUAL_CAPTURE_STORAGE_KEY)
+  );
+  const [probeSweepIds, setProbeSweepIds] = useState<string[]>(() =>
+    loadStoredIds(PROBE_SWEEP_STORAGE_KEY)
+  );
 
-  const calibrationSamplesRef = useRef<number[]>([]);
-  const isManualCalibratingRef = useRef(false);
-  const isAutoCalibratingRef = useRef(false);
-  const savingBaselineRef = useRef(false);
+  const prevControlRef = useRef<DeviceControlState>({ ...DEFAULT_DEVICE_CONTROL });
+  const pendingSinceRef = useRef<Partial<Record<RemoteCommandKey, number>>>({});
+  const manualResetKeysRef = useRef<Set<RemoteCommandKey>>(new Set());
+  const rawLogsRef = useRef<EnclosureLog[]>(rawLogs);
+  const liveStatusRef = useRef<LiveStatusData | null>(liveStatus);
+  const baselineOhmsRef = useRef<number | null>(baselineOhms);
+  const manualCaptureGraceTimerRef = useRef<number | null>(null);
+  const probeSweepDelayTimerRef = useRef<number | null>(null);
+  const manualCaptureWindowRef = useRef<{
+    active: boolean;
+    baselineIds: Set<string>;
+    startedAtSec: number;
+    matchedLogId: string | null;
+    acknowledgedAtMs: number | null;
+    ackTimeLabel: string | null;
+  }>({
+    active: false,
+    baselineIds: new Set(),
+    startedAtSec: 0,
+    matchedLogId: null,
+    acknowledgedAtMs: null,
+    ackTimeLabel: null,
+  });
+  const collectorRef = useRef<CalibrationCollectorState>(createCalibrationCollector(0));
+  const calibrationActiveRef = useRef(false);
 
-  const isAutoCalibrating = isFirebaseConfigured && baselineLoaded && baselineOhms === null;
-  const isCalibrating = isManualCalibrating || isAutoCalibrating;
+  const manualCaptureIdSet = useMemo(() => new Set(manualCaptureIds), [manualCaptureIds]);
+  const probeSweepIdSet = useMemo(() => new Set(probeSweepIds), [probeSweepIds]);
 
-  isAutoCalibratingRef.current = isAutoCalibrating;
+  const recordManualCaptureId = useCallback((logId: string) => {
+    if (!logId) return;
+    setManualCaptureIds((prev) => {
+      if (prev.includes(logId)) {
+        return prev;
+      }
+      const next = [...prev, logId].slice(-100);
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem(MANUAL_CAPTURE_STORAGE_KEY, JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota/privacy-mode errors
+      }
+      return next;
+    });
+  }, []);
+
+  const recordProbeSweepId = useCallback((logId: string) => {
+    if (!logId) return;
+    setProbeSweepIds((prev) => {
+      if (prev.includes(logId)) {
+        return prev;
+      }
+      const next = [...prev, logId].slice(-100);
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem(PROBE_SWEEP_STORAGE_KEY, JSON.stringify(next));
+        }
+      } catch {
+        // Ignore storage quota/privacy-mode errors
+      }
+      return next;
+    });
+  }, []);
+
+  const persistTriggerTag = useCallback((logId: string, trigger: 'manual' | 'probe_sweep') => {
+    if (!isFirebaseConfigured || !database || !logId) {
+      return;
+    }
+    void update(ref(database, `enclosure_logs/${logId}`), { trigger }).catch(() => {
+      // Ignore if strict RTDB rules forbid post-creation child updates; localStorage still tracks ID
+    });
+  }, []);
+
+  const clearManualCaptureGraceTimer = useCallback(() => {
+    if (manualCaptureGraceTimerRef.current !== null) {
+      window.clearTimeout(manualCaptureGraceTimerRef.current);
+      manualCaptureGraceTimerRef.current = null;
+    }
+  }, []);
+
+  const clearProbeSweepDelayTimer = useCallback(() => {
+    if (probeSweepDelayTimerRef.current !== null) {
+      window.clearTimeout(probeSweepDelayTimerRef.current);
+      probeSweepDelayTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -75,39 +199,79 @@ export default function App() {
     }
   }, [isDark]);
 
+  // Periodically advance clock so stale /live_status heartbeats mark ESP32 offline automatically
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   // Listen to /enclosure_logs, /device_config/baseline_ohms, and /device_control
   // (/live_status is listened to directly inside CorrosionMonitor via onValue)
   useEffect(() => {
     if (!isFirebaseConfigured || !database) {
-      setConnectionStatus('waiting');
       return;
     }
 
-    const logsQuery = query(ref(database, 'enclosure_logs'), limitToLast(20));
+    const db = database;
+    const logsQuery = query(ref(db, 'enclosure_logs'), limitToLast(20));
     const unsubscribeLogs = onValue(
       logsQuery,
       (snapshot) => {
         const rawVal = snapshot.val() as Record<string, unknown> | null;
         const parsed = parseEnclosureSnapshot(rawVal, 20);
+        rawLogsRef.current = parsed;
         setRawLogs(parsed);
-        if (parsed.length > 0) {
-          setConnectionStatus('online');
-        }
+        setFirebaseConnected(true);
         setFirebaseError(null);
+
+        const win = manualCaptureWindowRef.current;
+        if (win.active) {
+          if (
+            win.acknowledgedAtMs !== null &&
+            Date.now() - win.acknowledgedAtMs > MANUAL_CAPTURE_SYNC_GRACE_MS
+          ) {
+            win.active = false;
+            clearManualCaptureGraceTimer();
+          } else if (!win.matchedLogId) {
+            const matchedEntry = findManualCaptureMatch(
+              parsed,
+              win.baselineIds,
+              win.startedAtSec
+            );
+            if (matchedEntry) {
+              win.matchedLogId = matchedEntry.id;
+              recordManualCaptureId(matchedEntry.id);
+              persistTriggerTag(matchedEntry.id, 'manual');
+              clearManualCaptureGraceTimer();
+              if (win.acknowledgedAtMs !== null) {
+                win.active = false;
+                setCommandFeedback({
+                  type: 'acknowledged',
+                  previewLogId: matchedEntry.id,
+                  message: `ESP32 acknowledged Manual Capture at ${
+                    win.ackTimeLabel ?? formatTimestamp(matchedEntry.timestamp).time
+                  } — logged in Telemetry Log.`,
+                });
+              }
+            }
+          }
+        }
       },
       (error) => {
-        setConnectionStatus('waiting');
         setFirebaseError(error.message || 'Unable to read /enclosure_logs from Firebase RTDB.');
       }
     );
 
-    const baselineRef = ref(database, 'device_config/baseline_ohms');
+    const baselineRef = ref(db, 'device_config/baseline_ohms');
     const unsubscribeBaseline = onValue(
       baselineRef,
       (snapshot) => {
         const parsedBaseline = parseBaselineOhms(snapshot.val());
+        baselineOhmsRef.current = parsedBaseline;
         setBaselineOhms(parsedBaseline);
-        setBaselineLoaded(true);
+        setFirebaseConnected(true);
       },
       (error) => {
         setFirebaseError(
@@ -116,11 +280,167 @@ export default function App() {
       }
     );
 
-    const controlRef = ref(database, 'device_control');
+    const controlRef = ref(db, 'device_control');
     const unsubscribeControl = onValue(
       controlRef,
       (snapshot) => {
-        setDeviceControl(parseDeviceControl(snapshot.val()));
+        const nextControl = parseDeviceControl(snapshot.val());
+        const prevControl = prevControlRef.current;
+        const nowMs = Date.now();
+        const nowUnixSec = Math.floor(nowMs / 1000);
+
+        const keys: RemoteCommandKey[] = ['capture_now', 'read_sensor_now'];
+        for (const key of keys) {
+          if (nextControl[key] && !prevControl[key]) {
+            pendingSinceRef.current[key] = nowMs;
+            manualResetKeysRef.current.delete(key);
+            if (key === 'capture_now' && !manualCaptureWindowRef.current.active) {
+              clearManualCaptureGraceTimer();
+              manualCaptureWindowRef.current = {
+                active: true,
+                baselineIds: new Set(rawLogsRef.current.map((l) => l.id)),
+                startedAtSec: nowUnixSec,
+                matchedLogId: null,
+                acknowledgedAtMs: null,
+                ackTimeLabel: null,
+              };
+            }
+          } else if (nextControl[key] && pendingSinceRef.current[key] === undefined) {
+            // Flag was already true on page load — start timeout clock so stuck commands surface cleanly
+            pendingSinceRef.current[key] = nowMs;
+            if (key === 'capture_now' && !manualCaptureWindowRef.current.active) {
+              clearManualCaptureGraceTimer();
+              manualCaptureWindowRef.current = {
+                active: true,
+                baselineIds: new Set(rawLogsRef.current.map((l) => l.id)),
+                startedAtSec: nowUnixSec,
+                matchedLogId: null,
+                acknowledgedAtMs: null,
+                ackTimeLabel: null,
+              };
+            }
+          } else if (!nextControl[key] && prevControl[key]) {
+            delete pendingSinceRef.current[key];
+            setTimedOutCommand((curr) => (curr === key ? null : curr));
+
+            if (manualResetKeysRef.current.has(key)) {
+              manualResetKeysRef.current.delete(key);
+              if (key === 'capture_now') {
+                clearManualCaptureGraceTimer();
+                manualCaptureWindowRef.current.active = false;
+              }
+            } else {
+              const ackTime = formatTimestamp(nowUnixSec).time;
+              if (key === 'capture_now') {
+                const win = manualCaptureWindowRef.current;
+                let matchedId = win.matchedLogId;
+                if (!matchedId) {
+                  const candidate = findManualCaptureMatch(
+                    rawLogsRef.current,
+                    win.baselineIds,
+                    win.startedAtSec
+                  );
+                  if (candidate) {
+                    matchedId = candidate.id;
+                    recordManualCaptureId(candidate.id);
+                    persistTriggerTag(candidate.id, 'manual');
+                  }
+                }
+                if (matchedId) {
+                  clearManualCaptureGraceTimer();
+                  win.active = false;
+                  setCommandFeedback({
+                    type: 'acknowledged',
+                    previewLogId: matchedId,
+                    message: `ESP32 acknowledged Manual Capture at ${ackTime} — logged in Telemetry Log.`,
+                  });
+                } else {
+                  win.acknowledgedAtMs = nowMs;
+                  win.ackTimeLabel = ackTime;
+                  setCommandFeedback({
+                    type: 'acknowledged',
+                    message: `ESP32 acknowledged Manual Capture at ${ackTime} — syncing entry to Telemetry Log...`,
+                  });
+                  clearManualCaptureGraceTimer();
+                  manualCaptureGraceTimerRef.current = window.setTimeout(() => {
+                    manualCaptureGraceTimerRef.current = null;
+                    const activeWin = manualCaptureWindowRef.current;
+                    if (!activeWin.active || activeWin.matchedLogId) {
+                      return;
+                    }
+                    activeWin.active = false;
+                    const payload = buildCommandLogPayload(
+                      'manual',
+                      liveStatusRef.current,
+                      baselineOhmsRef.current,
+                      Math.floor(Date.now() / 1000)
+                    );
+                    void (async () => {
+                      try {
+                        const pushed = await push(ref(db, 'enclosure_logs'), payload);
+                        if (pushed.key) {
+                          recordManualCaptureId(pushed.key);
+                        }
+                        setCommandFeedback({
+                          type: 'acknowledged',
+                          previewLogId: pushed.key ?? undefined,
+                          message: `ESP32 acknowledged Manual Capture at ${ackTime} — logged to Telemetry Log (no camera frame uploaded).`,
+                        });
+                      } catch (error) {
+                        const msg =
+                          error instanceof Error
+                            ? error.message
+                            : 'Unable to log Manual Capture fallback entry.';
+                        setFirebaseError(msg);
+                      }
+                    })();
+                  }, MANUAL_CAPTURE_SYNC_GRACE_MS);
+                }
+              } else if (key === 'read_sensor_now') {
+                clearProbeSweepDelayTimer();
+                setCommandFeedback({
+                  type: 'acknowledged',
+                  message: `ESP32 acknowledged Probe Sweep at ${ackTime} — logging to Telemetry Log...`,
+                });
+                probeSweepDelayTimerRef.current = window.setTimeout(() => {
+                  probeSweepDelayTimerRef.current = null;
+                  const payload = buildCommandLogPayload(
+                    'probe_sweep',
+                    liveStatusRef.current,
+                    baselineOhmsRef.current,
+                    Math.floor(Date.now() / 1000)
+                  );
+                  void (async () => {
+                    try {
+                      const pushed = await push(ref(db, 'enclosure_logs'), payload);
+                      if (pushed.key) {
+                        recordProbeSweepId(pushed.key);
+                      }
+                      setCommandFeedback({
+                        type: 'acknowledged',
+                        message: `ESP32 acknowledged Probe Sweep at ${ackTime} — logged in Telemetry Log.`,
+                      });
+                    } catch (error) {
+                      const msg =
+                        error instanceof Error
+                          ? error.message
+                          : 'Failed to log Probe Sweep entry to /enclosure_logs.';
+                      setFirebaseError(msg);
+                      setCommandFeedback({
+                        type: 'error',
+                        message: `Probe Sweep acknowledged at ${ackTime}, but logging failed: ${msg}`,
+                      });
+                    }
+                  })();
+                }, PROBE_SWEEP_SYNC_DELAY_MS);
+              }
+            }
+          }
+        }
+
+        prevControlRef.current = nextControl;
+        setDeviceControl(nextControl);
+        setFirebaseConnected(true);
       },
       (error) => {
         setFirebaseError(error.message || 'Unable to read /device_control from Firebase RTDB.');
@@ -131,107 +451,173 @@ export default function App() {
       unsubscribeLogs();
       unsubscribeBaseline();
       unsubscribeControl();
+      clearManualCaptureGraceTimer();
+      clearProbeSweepDelayTimer();
     };
-  }, []);
+  }, [
+    recordManualCaptureId,
+    recordProbeSweepId,
+    persistTriggerTag,
+    clearManualCaptureGraceTimer,
+    clearProbeSweepDelayTimer,
+  ]);
+
+  // Monitor pending commands for ESP32 non-response timeout so buttons never stay permanently stuck
+  useEffect(() => {
+    const hasPending = deviceControl.capture_now || deviceControl.read_sensor_now;
+
+    if (!hasPending) {
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      const nowMs = Date.now();
+      const keys: RemoteCommandKey[] = ['capture_now', 'read_sensor_now'];
+      for (const key of keys) {
+        if (!deviceControl[key]) continue;
+        const startedAt = pendingSinceRef.current[key] ?? nowMs;
+        if (nowMs - startedAt >= COMMAND_TIMEOUT_MS) {
+          setTimedOutCommand(key);
+          setCommandFeedback({
+            type: 'timeout',
+            message: `ESP32 did not acknowledge ${COMMAND_LABELS[key]} within ${
+              COMMAND_TIMEOUT_MS / 1000
+            }s. Verify device power, Wi-Fi, or reset the command.`,
+            stuckCommand: key,
+          });
+          break;
+        }
+      }
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [deviceControl]);
+
+  const connectionStatus: ConnectionStatus = useMemo(() => {
+    if (!isFirebaseConfigured) {
+      return 'waiting';
+    }
+    if (!firebaseConnected && liveStatus === null && rawLogs.length === 0) {
+      return 'waiting';
+    }
+    return isEsp32DeviceOnline(liveStatus, nowSec, ESP32_HEARTBEAT_TIMEOUT_SEC)
+      ? 'online'
+      : 'offline';
+  }, [firebaseConnected, liveStatus, rawLogs.length, nowSec]);
 
   const handleLiveStatusUpdate = useCallback((parsedLive: LiveStatusData | null) => {
+    liveStatusRef.current = parsedLive;
     setLiveStatus(parsedLive);
-    if (parsedLive !== null) {
-      setConnectionStatus('online');
-    }
+    setFirebaseConnected(true);
+    setNowSec(Math.floor(Date.now() / 1000));
   }, []);
 
   const handleCorrosionFirebaseError = useCallback((message: string) => {
     setFirebaseError(message);
   }, []);
 
-  const persistCalibratedBaseline = async (averageOhms: number) => {
-    if (!isFirebaseConfigured || !database) {
-      setBaselineOhms(averageOhms);
-      isManualCalibratingRef.current = false;
-      setIsManualCalibrating(false);
-      calibrationSamplesRef.current = [];
-      setCalibrationSamples([]);
-      return;
-    }
-
-    savingBaselineRef.current = true;
-    setIsSavingBaseline(true);
-    setFirebaseError(null);
-    try {
-      await set(ref(database, 'device_config/baseline_ohms'), averageOhms);
-      setBaselineOhms(averageOhms);
-      isManualCalibratingRef.current = false;
-      setIsManualCalibrating(false);
-      calibrationSamplesRef.current = [];
-      setCalibrationSamples([]);
-    } catch (error) {
-      setFirebaseError(
-        error instanceof Error ? error.message : 'Failed to save calibrated baseline resistance.'
-      );
-    } finally {
-      savingBaselineRef.current = false;
-      setIsSavingBaseline(false);
-    }
-  };
-
-  // Collect 5 valid /live_status readings whenever auto-calibrating or manual calibration is active
-  useEffect(() => {
-    if (!isFirebaseConfigured || !database || savingBaselineRef.current) {
-      return;
-    }
-    if (!isAutoCalibratingRef.current && !isManualCalibratingRef.current) {
-      return;
-    }
-    if (!isValidCalibrationReading(liveStatus)) {
-      return;
-    }
-
-    const nextSamples = [...calibrationSamplesRef.current, liveStatus!.resistance_ohms];
-    calibrationSamplesRef.current = nextSamples;
-    setCalibrationSamples(nextSamples);
-
-    if (nextSamples.length >= BASELINE_SAMPLE_TARGET) {
-      const averageOhms = computeAverageResistance(
-        nextSamples.slice(0, BASELINE_SAMPLE_TARGET)
-      );
-      if (averageOhms !== null) {
-        void persistCalibratedBaseline(averageOhms);
-      }
-    }
-  }, [liveStatus]);
-
+  // Preserve ESP32-published corrosion_drift_pct values and annotate manual captures & probe sweeps
   const logs = useMemo(
-    () => applyBaselineToLogs(rawLogs, baselineOhms),
-    [rawLogs, baselineOhms]
+    () =>
+      rawLogs.map((entry) => ({
+        ...entry,
+        trigger: getLogTrigger(entry, manualCaptureIdSet, probeSweepIdSet),
+      })),
+    [rawLogs, manualCaptureIdSet, probeSweepIdSet]
   );
 
   const latestLog = logs.length > 0 ? logs[0] : null;
+  const latestVisualLog = useMemo(
+    () => logs.find((entry) => Boolean(formatImageSrc(entry.image))) ?? latestLog,
+    [logs, latestLog]
+  );
+  const feedbackPreviewLog = useMemo(
+    () =>
+      commandFeedback?.previewLogId
+        ? logs.find((entry) => entry.id === commandFeedback.previewLogId) ?? null
+        : null,
+    [commandFeedback?.previewLogId, logs]
+  );
 
-  const handleStartCalibration = () => {
-    if (isCalibrating || isSavingBaseline) return;
-
-    if (!isFirebaseConfigured || !database) {
-      const recentFive = rawLogs
-        .slice(0, BASELINE_SAMPLE_TARGET)
-        .map((entry) => entry.resistance_ohms);
-      const averageOhms = computeAverageResistance(recentFive);
-      if (averageOhms !== null) {
-        setBaselineOhms(averageOhms);
+  const dispatchCommand = useCallback(
+    async (key: RemoteCommandKey) => {
+      if (deviceControl[key] && timedOutCommand !== key) {
+        return;
       }
-      return;
-    }
 
-    const seedSamples = isValidCalibrationReading(liveStatus)
-      ? [liveStatus!.resistance_ohms]
-      : [];
-    calibrationSamplesRef.current = seedSamples;
-    setCalibrationSamples(seedSamples);
-    isManualCalibratingRef.current = true;
-    setIsManualCalibrating(true);
-  };
+      if (!isFirebaseConfigured || !database) {
+        if (key === 'capture_now') {
+          const entry = createSimulatedEntry(rawLogsRef.current, false, 'manual');
+          rawLogsRef.current = [entry, ...rawLogsRef.current].slice(0, 20);
+          setRawLogs(rawLogsRef.current);
+          recordManualCaptureId(entry.id);
+          setCommandFeedback({
+            type: 'acknowledged',
+            previewLogId: entry.id,
+            message: `Manual Capture logged at ${formatTimestamp(entry.timestamp).time}.`,
+          });
+          return;
+        }
+        if (key === 'read_sensor_now') {
+          const entry = createSimulatedEntry(rawLogsRef.current, false, 'probe_sweep');
+          rawLogsRef.current = [entry, ...rawLogsRef.current].slice(0, 20);
+          setRawLogs(rawLogsRef.current);
+          recordProbeSweepId(entry.id);
+          setCommandFeedback({
+            type: 'acknowledged',
+            message: `Probe Sweep logged to Telemetry Log at ${formatTimestamp(entry.timestamp).time}.`,
+          });
+          return;
+        }
+        setDeviceControl((prev) => ({ ...prev, [key]: true }));
+        return;
+      }
 
-  const handleToggleFlash = async () => {
+      setFirebaseError(null);
+      setTimedOutCommand(null);
+      setCommandFeedback(null);
+      pendingSinceRef.current[key] = Date.now();
+      manualResetKeysRef.current.delete(key);
+
+      if (key === 'capture_now') {
+        clearManualCaptureGraceTimer();
+        manualCaptureWindowRef.current = {
+          active: true,
+          baselineIds: new Set(rawLogsRef.current.map((l) => l.id)),
+          startedAtSec: Math.floor(Date.now() / 1000),
+          matchedLogId: null,
+          acknowledgedAtMs: null,
+          ackTimeLabel: null,
+        };
+      }
+
+      try {
+        await update(ref(database, 'device_control'), { [key]: true });
+      } catch (error) {
+        delete pendingSinceRef.current[key];
+        if (key === 'capture_now') {
+          clearManualCaptureGraceTimer();
+          manualCaptureWindowRef.current.active = false;
+        }
+        const msg =
+          error instanceof Error ? error.message : `Failed to send ${key} command to Firebase.`;
+        setFirebaseError(msg);
+        setCommandFeedback({
+          type: 'error',
+          message: `Failed to send ${COMMAND_LABELS[key]}: ${msg}`,
+        });
+      }
+    },
+    [
+      deviceControl,
+      timedOutCommand,
+      recordManualCaptureId,
+      recordProbeSweepId,
+      clearManualCaptureGraceTimer,
+    ]
+  );
+
+  const handleToggleFlash = useCallback(async () => {
     const nextFlash = !deviceControl.flash;
     if (!isFirebaseConfigured || !database) {
       setDeviceControl((prev) => ({ ...prev, flash: nextFlash }));
@@ -243,47 +629,185 @@ export default function App() {
     try {
       await update(ref(database, 'device_control'), { flash: nextFlash });
     } catch (error) {
-      setFirebaseError(
-        error instanceof Error ? error.message : 'Failed to toggle Flash LED state.'
-      );
+      const msg = error instanceof Error ? error.message : 'Failed to toggle Flash LED state.';
+      setFirebaseError(msg);
+      setCommandFeedback({ type: 'error', message: msg });
     } finally {
       setIsUpdatingFlash(false);
     }
-  };
+  }, [deviceControl.flash]);
 
-  const handleCaptureNow = async () => {
-    if (deviceControl.capture_now) return;
-    if (!isFirebaseConfigured || !database) {
-      setDeviceControl((prev) => ({ ...prev, capture_now: true }));
+  const handleCaptureNow = useCallback(() => {
+    void dispatchCommand('capture_now');
+  }, [dispatchCommand]);
+
+  const handleReadSensorNow = useCallback(() => {
+    void dispatchCommand('read_sensor_now');
+  }, [dispatchCommand]);
+
+  const handleStartCalibration = useCallback(() => {
+    if (
+      calibrationActiveRef.current ||
+      calibrationStatus === 'collecting' ||
+      calibrationStatus === 'saving'
+    ) {
       return;
     }
 
-    setFirebaseError(null);
-    try {
-      await update(ref(database, 'device_control'), { capture_now: true });
-    } catch (error) {
-      setFirebaseError(
-        error instanceof Error ? error.message : 'Failed to send capture_now command.'
-      );
-    }
-  };
-
-  const handleReadSensorNow = async () => {
-    if (deviceControl.read_sensor_now) return;
     if (!isFirebaseConfigured || !database) {
-      setDeviceControl((prev) => ({ ...prev, read_sensor_now: true }));
+      setCalibrationStatus('error');
+      setCalibrationProgress(0);
+      setCalibrationMessage(null);
+      setCalibrationNotice({
+        type: 'error',
+        message: 'Cannot calibrate baseline: Firebase Realtime Database is not configured.',
+      });
       return;
     }
 
-    setFirebaseError(null);
+    collectorRef.current = createCalibrationCollector(liveStatus?.timestamp ?? 0);
+    calibrationActiveRef.current = true;
+    setCalibrationStatus('collecting');
+    setCalibrationProgress(0);
+    setCalibrationNotice(null);
+    setCalibrationMessage(`Waiting for 5 distinct valid readings (0/${BASELINE_SAMPLE_TARGET})...`);
+  }, [calibrationStatus, liveStatus?.timestamp]);
+
+  const handleCancelCalibration = useCallback(() => {
+    calibrationActiveRef.current = false;
+    collectorRef.current = createCalibrationCollector(0);
+    setCalibrationStatus('idle');
+    setCalibrationProgress(0);
+    setCalibrationMessage(null);
+    setCalibrationNotice(null);
+  }, []);
+
+  // Collect 5 valid, distinct-timestamp /live_status samples on the website and save average to /device_config/baseline_ohms
+  useEffect(() => {
+    if (calibrationStatus !== 'collecting' || !calibrationActiveRef.current || !liveStatus) {
+      return;
+    }
+
+    const { next, outcome, averageOhms } = tryCollectCalibrationSample(
+      collectorRef.current,
+      liveStatus,
+      BASELINE_SAMPLE_TARGET
+    );
+
+    if (outcome === 'ignored_invalid') {
+      if (!liveStatus.probe_connected) {
+        setCalibrationMessage(
+          `Probe disconnected — ignoring invalid reading (${collectorRef.current.samples.length}/${BASELINE_SAMPLE_TARGET})`
+        );
+      } else {
+        setCalibrationMessage(
+          `Invalid resistance reading ignored (${collectorRef.current.samples.length}/${BASELINE_SAMPLE_TARGET})`
+        );
+      }
+      return;
+    }
+
+    if (outcome === 'ignored_duplicate' || outcome === 'already_full') {
+      return;
+    }
+
+    collectorRef.current = next;
+    setCalibrationProgress(next.samples.length);
+
+    if (outcome === 'collected') {
+      const sampleVal = liveStatus.resistance_ohms?.toFixed(4) ?? '—';
+      setCalibrationMessage(
+        `Sample ${next.samples.length}/${BASELINE_SAMPLE_TARGET}: ${sampleVal} Ω`
+      );
+      return;
+    }
+
+    // 5 distinct valid readings collected -> save numeric arithmetic average to Firebase
+    calibrationActiveRef.current = false;
+
+    if (averageOhms === null || !Number.isFinite(averageOhms) || averageOhms <= 0) {
+      collectorRef.current = createCalibrationCollector(0);
+      setCalibrationProgress(0);
+      setCalibrationStatus('error');
+      setCalibrationMessage(null);
+      setCalibrationNotice({
+        type: 'error',
+        message: 'Calibration aborted: unable to compute a valid positive resistance average.',
+      });
+      return;
+    }
+
+    const numericBaseline = Number(averageOhms);
+    setCalibrationStatus('saving');
+    setCalibrationMessage(
+      `Saving ${numericBaseline.toFixed(4)} Ω average to /device_config/baseline_ohms...`
+    );
+
+    void (async () => {
+      try {
+        if (!database) {
+          throw new Error('Firebase Realtime Database is not initialized.');
+        }
+        await set(ref(database, 'device_config/baseline_ohms'), numericBaseline);
+        collectorRef.current = createCalibrationCollector(0);
+        setCalibrationProgress(0);
+        setCalibrationStatus('success');
+        setCalibrationMessage(null);
+        setCalibrationNotice({
+          type: 'success',
+          baselineOhms: numericBaseline,
+          message: `Baseline calibrated and saved: ${numericBaseline.toFixed(4)} Ω (5-reading average).`,
+        });
+      } catch (error) {
+        collectorRef.current = createCalibrationCollector(0);
+        setCalibrationProgress(0);
+        setCalibrationStatus('error');
+        setCalibrationMessage(null);
+        const msg =
+          error instanceof Error
+            ? error.message
+            : 'Failed to save /device_config/baseline_ohms in Firebase.';
+        setCalibrationNotice({
+          type: 'error',
+          message: `Calibration save failed (previous baseline preserved): ${msg}`,
+        });
+      }
+    })();
+  }, [calibrationStatus, liveStatus]);
+
+  const handleResetStuckCommand = useCallback(async (key: RemoteCommandKey) => {
+    if (!isFirebaseConfigured || !database) {
+      setDeviceControl((prev) => ({ ...prev, [key]: false }));
+      setTimedOutCommand(null);
+      setCommandFeedback(null);
+      return;
+    }
+
+    manualResetKeysRef.current.add(key);
+    delete pendingSinceRef.current[key];
+    if (key === 'capture_now') {
+      clearManualCaptureGraceTimer();
+      manualCaptureWindowRef.current.active = false;
+    }
     try {
-      await update(ref(database, 'device_control'), { read_sensor_now: true });
+      await update(ref(database, 'device_control'), { [key]: false });
+      setTimedOutCommand(null);
+      setCommandFeedback(null);
     } catch (error) {
+      manualResetKeysRef.current.delete(key);
       setFirebaseError(
-        error instanceof Error ? error.message : 'Failed to send read_sensor_now command.'
+        error instanceof Error ? error.message : `Failed to reset ${key} flag in Firebase.`
       );
     }
-  };
+  }, [clearManualCaptureGraceTimer]);
+
+  const handleExpandLog = useCallback((log: EnclosureLog) => {
+    setSelectedLog(log);
+  }, []);
+
+  const handleCloseModal = useCallback(() => {
+    setSelectedLog(null);
+  }, []);
 
   const handleSimulateEntry = (motion: boolean) => {
     setRawLogs((prev) => {
@@ -310,6 +834,7 @@ export default function App() {
     >
       <TopNav
         connectionStatus={connectionStatus}
+        lastHeartbeatSec={liveStatus?.timestamp ?? null}
         isDark={isDark}
         onToggleTheme={() => setIsDark((prev) => !prev)}
       />
@@ -377,10 +902,7 @@ export default function App() {
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
           <div className="lg:col-span-5 flex flex-col">
-            <LatestCaptureCard
-              latestLog={latestLog}
-              onExpandImage={(log) => setSelectedLog(log)}
-            />
+            <LatestCaptureCard latestLog={latestVisualLog} onExpandImage={handleExpandLog} />
           </div>
           <div className="lg:col-span-7 flex flex-col">
             <CorrosionMonitor
@@ -390,11 +912,13 @@ export default function App() {
               onLiveStatusUpdate={handleLiveStatusUpdate}
               onFirebaseError={handleCorrosionFirebaseError}
               baselineOhms={baselineOhms}
-              isCalibrating={isCalibrating}
-              calibrationCount={Math.min(calibrationSamples.length, BASELINE_SAMPLE_TARGET)}
-              calibrationTarget={BASELINE_SAMPLE_TARGET}
+              calibrationStatus={calibrationStatus}
+              calibrationProgress={calibrationProgress}
+              calibrationMessage={calibrationMessage}
+              calibrationNotice={calibrationNotice}
               onStartCalibration={handleStartCalibration}
-              isSavingBaseline={isSavingBaseline}
+              onCancelCalibration={handleCancelCalibration}
+              connectionStatus={connectionStatus}
               isDark={isDark}
             />
           </div>
@@ -402,22 +926,28 @@ export default function App() {
 
         <RemoteControlPanel
           control={deviceControl}
+          connectionStatus={connectionStatus}
           isUpdatingFlash={isUpdatingFlash}
+          isProbeDisconnected={liveStatus !== null && !liveStatus.probe_connected}
+          timedOutCommand={timedOutCommand}
+          commandFeedback={commandFeedback}
+          previewLog={feedbackPreviewLog}
+          calibrationStatus={calibrationStatus}
+          calibrationProgress={calibrationProgress}
+          calibrationNotice={calibrationNotice}
           onToggleFlash={handleToggleFlash}
           onCaptureNow={handleCaptureNow}
           onReadSensorNow={handleReadSensorNow}
+          onCalibrateBaseline={handleStartCalibration}
+          onCancelCalibration={handleCancelCalibration}
+          onPreviewCapture={handleExpandLog}
+          onResetStuckCommand={handleResetStuckCommand}
         />
 
-        <TelemetryLogTable
-          logs={logs}
-          onPreviewLog={(log) => setSelectedLog(log)}
-        />
+        <TelemetryLogTable logs={logs} onPreviewLog={handleExpandLog} />
       </main>
 
-      <CapturePreviewModal
-        log={selectedLog}
-        onClose={() => setSelectedLog(null)}
-      />
+      <CapturePreviewModal log={selectedLog} onClose={handleCloseModal} />
     </div>
   );
 }

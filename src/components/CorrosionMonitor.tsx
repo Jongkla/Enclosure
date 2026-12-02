@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   ResponsiveContainer,
   LineChart,
@@ -17,17 +17,31 @@ import {
   Crosshair,
   AlertOctagon,
   Loader2,
+  X,
+  CheckCircle2,
 } from 'lucide-react';
 import { database, isFirebaseConfigured, ref, onValue } from '../firebase.js';
 import {
+  BASELINE_SAMPLE_TARGET,
+  type CalibrationStatus,
+  type ConnectionStatus,
   type EnclosureLog,
   type LiveStatusData,
+  type CaptureTrigger,
   calculateCorrosionDriftPct,
   formatTimestamp,
   getCorrosionStatus,
+  getLogTrigger,
+  getValidHistoricalLogs,
   normalizeUnixTimestampMs,
   parseLiveStatus,
 } from '../utils/telemetry';
+
+export interface CalibrationNotice {
+  type: 'success' | 'error';
+  message: string;
+  baselineOhms?: number;
+}
 
 interface CorrosionMonitorProps {
   logs: EnclosureLog[];
@@ -36,11 +50,13 @@ interface CorrosionMonitorProps {
   onLiveStatusUpdate?: (status: LiveStatusData | null) => void;
   onFirebaseError?: (message: string) => void;
   baselineOhms: number | null;
-  isCalibrating: boolean;
-  calibrationCount: number;
-  calibrationTarget: number;
+  calibrationStatus: CalibrationStatus;
+  calibrationProgress: number;
+  calibrationMessage?: string | null;
+  calibrationNotice?: CalibrationNotice | null;
   onStartCalibration: () => void;
-  isSavingBaseline: boolean;
+  onCancelCalibration: () => void;
+  connectionStatus: ConnectionStatus;
   isDark: boolean;
 }
 
@@ -50,20 +66,23 @@ interface ChartPoint {
   resistance_ohms: number;
   corrosion_drift_pct: number;
   motion: boolean;
+  trigger: CaptureTrigger;
 }
 
-export function CorrosionMonitor({
+export const CorrosionMonitor = memo(function CorrosionMonitor({
   logs,
   latestLog,
   liveStatus = null,
   onLiveStatusUpdate,
   onFirebaseError,
   baselineOhms,
-  isCalibrating,
-  calibrationCount,
-  calibrationTarget,
+  calibrationStatus,
+  calibrationProgress,
+  calibrationMessage = null,
+  calibrationNotice = null,
   onStartCalibration,
-  isSavingBaseline,
+  onCancelCalibration,
+  connectionStatus,
   isDark,
 }: CorrosionMonitorProps) {
   const [directLiveStatus, setDirectLiveStatus] = useState<LiveStatusData | null>(null);
@@ -93,42 +112,62 @@ export function CorrosionMonitor({
 
   const activeLiveStatus = directLiveStatus ?? liveStatus;
   const isProbeDisconnected = activeLiveStatus !== null && !activeLiveStatus.probe_connected;
+  const isCalibrationCollecting = calibrationStatus === 'collecting';
+  const isCalibrationSaving = calibrationStatus === 'saving';
+  const isCalibrationActive = isCalibrationCollecting || isCalibrationSaving;
+
+  // Never treat 0 or disconnected resistance as a valid measurement
   const resistance = activeLiveStatus
     ? activeLiveStatus.resistance_ohms
-    : latestLog
+    : latestLog && latestLog.resistance_ohms > 0
       ? latestLog.resistance_ohms
       : null;
-  const activeBaseline = activeLiveStatus?.baseline_ohms ?? baselineOhms ?? null;
-  const driftPct =
-    activeLiveStatus !== null
-      ? Math.max(0, activeLiveStatus.corrosion_drift_pct)
-      : resistance !== null
-        ? calculateCorrosionDriftPct(
-            resistance,
-            activeBaseline,
-            latestLog?.corrosion_drift_pct ?? 0
-          )
-        : null;
+
+  // Single canonical baseline: prefer /device_config/baseline_ohms when calibrated, else /live_status.baseline_ohms
+  const activeBaseline = baselineOhms ?? activeLiveStatus?.baseline_ohms ?? null;
+
+  // Use firmware-provided corrosion_drift_pct directly; only compute ((R - R0) / R0) * 100 if firmware left drift null
+  let driftPct: number | null = null;
+  if (!isProbeDisconnected) {
+    if (activeLiveStatus) {
+      if (activeLiveStatus.corrosion_drift_pct !== null) {
+        driftPct = Math.max(0, activeLiveStatus.corrosion_drift_pct);
+      } else if (resistance !== null && activeBaseline !== null && activeBaseline > 0) {
+        driftPct = calculateCorrosionDriftPct(resistance, activeBaseline, 0);
+      }
+    } else if (latestLog && latestLog.resistance_ohms > 0) {
+      driftPct = Math.max(0, latestLog.corrosion_drift_pct);
+    }
+  }
+
   const status = driftPct !== null ? getCorrosionStatus(driftPct) : null;
   const deltaOhms =
-    resistance !== null && activeBaseline !== null ? resistance - activeBaseline : null;
+    !isProbeDisconnected && resistance !== null && activeBaseline !== null
+      ? resistance - activeBaseline
+      : null;
   const liveUpdatedTime =
     activeLiveStatus && activeLiveStatus.timestamp > 0
       ? formatTimestamp(activeLiveStatus.timestamp)
-      : null;
+      : latestLog && latestLog.timestamp > 0
+        ? formatTimestamp(latestLog.timestamp)
+        : null;
 
-  const chartData: ChartPoint[] = [...logs]
-    .sort((a, b) => normalizeUnixTimestampMs(a.timestamp) - normalizeUnixTimestampMs(b.timestamp))
-    .map((entry) => {
-      const formatted = formatTimestamp(entry.timestamp);
-      return {
-        timeLabel: formatted.shortTime,
-        fullTime: formatted.full,
-        resistance_ohms: entry.resistance_ohms,
-        corrosion_drift_pct: Math.max(0, entry.corrosion_drift_pct),
-        motion: entry.motion,
-      };
-    });
+  // Filter out invalid/open-circuit historical points so the chart never mixes errors with valid readings
+  const chartData: ChartPoint[] = useMemo(() => {
+    return getValidHistoricalLogs(logs)
+      .sort((a, b) => normalizeUnixTimestampMs(a.timestamp) - normalizeUnixTimestampMs(b.timestamp))
+      .map((entry) => {
+        const formatted = formatTimestamp(entry.timestamp);
+        return {
+          timeLabel: formatted.shortTime,
+          fullTime: formatted.full,
+          resistance_ohms: entry.resistance_ohms,
+          corrosion_drift_pct: Math.max(0, entry.corrosion_drift_pct),
+          motion: entry.motion,
+          trigger: getLogTrigger(entry),
+        };
+      });
+  }, [logs]);
 
   const gridStroke = isDark ? '#1E293B' : '#E2E8F0';
   const tickColor = isDark ? '#94A3B8' : '#64748B';
@@ -160,12 +199,19 @@ export function CorrosionMonitor({
           >
             Copper ER Corrosion Monitor
           </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
+          <p
+            data-testid="last-sensor-update"
+            className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums"
+          >
             {activeLiveStatus
-              ? `Live /live_status telemetry${
-                  liveUpdatedTime ? ` · Updated ${liveUpdatedTime.time}` : ''
+              ? `Last Sensor Update: ${
+                  liveUpdatedTime ? liveUpdatedTime.full : 'Awaiting timestamp'
+                }${connectionStatus === 'offline' ? ' · Heartbeat Stale (ESP32 Offline)' : ''}${
+                  activeLiveStatus.motion ? ' · Radar Motion Active' : ''
                 }`
-              : 'Electrical resistance probe telemetry and cumulative oxidation drift (ΔR / R₀)'}
+              : `Serpentine copper ER probe · Drift ((R − R₀) / R₀) × 100 · Last Update: ${
+                  liveUpdatedTime ? liveUpdatedTime.full : 'Awaiting reading'
+                }`}
           </p>
         </div>
 
@@ -196,7 +242,7 @@ export function CorrosionMonitor({
             <span>Probe Disconnected / Open Circuit</span>
           </div>
           <span className="text-xs font-mono text-rose-100 whitespace-nowrap">
-            Check ER probe wiring
+            Check INA219 &amp; ER probe wiring
           </span>
         </div>
       )}
@@ -209,65 +255,109 @@ export function CorrosionMonitor({
                 <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
                   Current Probe Resistance
                 </span>
-                <button
-                  type="button"
-                  onClick={onStartCalibration}
-                  disabled={
-                    resistance === null ||
-                    isProbeDisconnected ||
-                    isCalibrating ||
-                    isSavingBaseline
-                  }
-                  data-testid="calibrate-baseline-btn"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  {isCalibrating || isSavingBaseline ? (
-                    <Loader2 className="w-3.5 h-3.5 text-sky-500 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <Crosshair className="w-3.5 h-3.5 text-sky-500" aria-hidden="true" />
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={onStartCalibration}
+                    disabled={isProbeDisconnected || isCalibrationActive}
+                    data-testid="calibrate-baseline-btn"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {isCalibrationActive ? (
+                      <Loader2 className="w-3.5 h-3.5 text-sky-500 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Crosshair className="w-3.5 h-3.5 text-sky-500" aria-hidden="true" />
+                    )}
+                    <span>
+                      {isCalibrationSaving
+                        ? 'Saving Baseline...'
+                        : isCalibrationCollecting
+                          ? `Calibrating (${calibrationProgress}/${BASELINE_SAMPLE_TARGET})`
+                          : 'Calibrate Baseline (5-Sample Avg)'}
+                    </span>
+                  </button>
+                  {isCalibrationCollecting && (
+                    <button
+                      type="button"
+                      onClick={onCancelCalibration}
+                      data-testid="cancel-calibration-btn"
+                      aria-label="Cancel baseline calibration"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-rose-200 dark:border-rose-800/70 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 dark:hover:bg-rose-950/70 text-xs font-medium text-rose-700 dark:text-rose-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" aria-hidden="true" />
+                      <span>Cancel</span>
+                    </button>
                   )}
-                  <span>Calibrate Baseline (5-Sample Avg)</span>
-                </button>
+                </div>
               </div>
               <div className="mt-2 flex items-baseline gap-1.5">
                 <span
                   data-testid="kpi-resistance"
                   className="text-3xl font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100"
                 >
-                  {resistance !== null ? resistance.toFixed(3) : '—'}
+                  {!isProbeDisconnected && resistance !== null ? resistance.toFixed(3) : '—'}
                 </span>
                 <span className="text-sm font-mono text-slate-500 dark:text-slate-400">Ω</span>
               </div>
             </div>
-            {isCalibrating || isSavingBaseline ? (
-              <p
+            {isCalibrationActive ? (
+              <div
                 role="status"
                 aria-live="polite"
                 data-testid="calibrating-status"
-                className="inline-flex items-center gap-1.5 text-xs font-mono tabular-nums font-medium text-sky-600 dark:text-sky-400"
+                className="space-y-1"
               >
-                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
-                <span>
-                  {isSavingBaseline
-                    ? 'Saving calibrated baseline R₀...'
-                    : `Calibrating Baseline... (${calibrationCount}/${calibrationTarget})`}
-                </span>
-              </p>
+                <p className="inline-flex items-center gap-1.5 text-xs font-mono tabular-nums font-medium text-sky-600 dark:text-sky-400">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+                  <span>
+                    {isCalibrationSaving
+                      ? `Saving ${calibrationProgress}/${BASELINE_SAMPLE_TARGET} readings to Firebase...`
+                      : `Calibrating Baseline: ${calibrationProgress}/${BASELINE_SAMPLE_TARGET} readings`}
+                  </span>
+                </p>
+                {calibrationMessage && (
+                  <p className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {calibrationMessage}
+                  </p>
+                )}
+              </div>
             ) : (
-              <p
-                data-testid="baseline-readout"
-                className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400"
-              >
-                {activeBaseline !== null
-                  ? `Baseline R₀: ${activeBaseline.toFixed(4)} Ω${
-                      deltaOhms !== null
-                        ? ` · ΔR: ${(deltaOhms >= 0 ? '+' : '') + deltaOhms.toFixed(3)} Ω`
-                        : ''
-                    }`
-                  : resistance !== null
-                    ? 'Baseline R₀: Awaiting 5-sample calibration'
-                    : 'Baseline R₀: Not calibrated yet'}
-              </p>
+              <div className="space-y-1">
+                <p
+                  data-testid="baseline-readout"
+                  className={`text-xs font-mono tabular-nums ${
+                    activeBaseline === null
+                      ? 'text-amber-600 dark:text-amber-400 font-medium'
+                      : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {activeBaseline !== null
+                    ? `Original Baseline R₀: ${activeBaseline.toFixed(4)} Ω${
+                        deltaOhms !== null
+                          ? ` · ΔR: ${(deltaOhms >= 0 ? '+' : '') + deltaOhms.toFixed(3)} Ω`
+                          : ''
+                      }`
+                    : 'Original Baseline R₀: Not calibrated — confirm uncorroded probe before calibrating'}
+                </p>
+                {calibrationNotice && (
+                  <p
+                    role={calibrationNotice.type === 'success' ? 'status' : 'alert'}
+                    data-testid="calibration-inline-notice"
+                    className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${
+                      calibrationNotice.type === 'success'
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-rose-600 dark:text-rose-400'
+                    }`}
+                  >
+                    {calibrationNotice.type === 'success' ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    )}
+                    <span>{calibrationNotice.message}</span>
+                  </p>
+                )}
+              </div>
             )}
           </div>
 
@@ -283,6 +373,14 @@ export function CorrosionMonitor({
                 >
                   <AlertOctagon className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>Open Circuit</span>
+                </span>
+              ) : activeBaseline === null ? (
+                <span
+                  data-testid="corrosion-alert-badge"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium border whitespace-nowrap shrink-0 bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Uncalibrated</span>
                 </span>
               ) : (
                 status && (
@@ -314,7 +412,15 @@ export function CorrosionMonitor({
               <span className="text-sm font-mono text-slate-500 dark:text-slate-400">%</span>
             </div>
             <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-              {status ? status.description : 'Critical threshold triggers above 5.00% drift'}
+              {isProbeDisconnected
+                ? 'Probe disconnected — measurements suspended until circuit closes'
+                : activeBaseline === null
+                  ? driftPct !== null
+                    ? 'Live /live_status drift · calibrate Baseline R₀ to establish reference'
+                    : 'Baseline R₀ is required before corrosion drift can be computed'
+                  : status
+                    ? status.description
+                    : 'Critical threshold triggers above 5.00% drift'}
             </p>
           </div>
         </div>
@@ -360,6 +466,19 @@ export function CorrosionMonitor({
                   />
                   <ReferenceLine
                     yAxisId="drift"
+                    y={2}
+                    stroke="#F59E0B"
+                    strokeDasharray="4 4"
+                    label={{
+                      value: '2% Early-Moderate',
+                      position: 'insideTopLeft',
+                      fill: '#F59E0B',
+                      fontSize: 10,
+                      fontFamily: 'JetBrains Mono',
+                    }}
+                  />
+                  <ReferenceLine
+                    yAxisId="drift"
                     y={5}
                     stroke="#EF4444"
                     strokeDasharray="4 4"
@@ -391,7 +510,13 @@ export function CorrosionMonitor({
                             <span>{point.resistance_ohms.toFixed(3)} Ω</span>
                           </div>
                           <div className="mt-1 pt-1 border-t border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
-                            {point.motion ? 'Trigger: Motion Detected' : 'Trigger: Scheduled Check'}
+                            {point.trigger === 'manual'
+                              ? 'Trigger: Manual Capture'
+                              : point.trigger === 'probe_sweep'
+                                ? 'Trigger: Probe Sweep'
+                                : point.trigger === 'motion'
+                                  ? 'Trigger: Motion Detected'
+                                  : 'Trigger: Scheduled Check'}
                           </div>
                         </div>
                       );
@@ -427,10 +552,10 @@ export function CorrosionMonitor({
             <div className="h-[270px] flex flex-col items-center justify-center text-center p-6">
               <Activity className="w-7 h-7 text-slate-400 dark:text-slate-500 mb-2" aria-hidden="true" />
               <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
-                No corrosion telemetry plotted
+                No valid corrosion telemetry plotted
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Resistance and cumulative drift curves will render as readings arrive.
+                Valid positive resistance and drift curves will render as sensor readings arrive.
               </p>
             </div>
           )}
@@ -438,4 +563,4 @@ export function CorrosionMonitor({
       </div>
     </section>
   );
-}
+});

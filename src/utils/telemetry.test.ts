@@ -16,18 +16,34 @@ import {
   applyBaselineToLogs,
   computeAverageResistance,
   isValidCalibrationReading,
+  isEsp32DeviceOnline,
+  getValidHistoricalLogs,
+  createCalibrationCollector,
+  tryCollectCalibrationSample,
+  getLogTrigger,
+  findManualCaptureMatch,
+  buildCommandLogPayload,
 } from './telemetry';
 
-test('getCorrosionStatus classifies Normal, Warning, and Critical (>5%) thresholds', () => {
+test('getCorrosionStatus classifies Normal (<2%), Early-to-Moderate Corrosion (2%-5%), and Critical (>5%) RRL thresholds', () => {
+  assert.equal(getCorrosionStatus(-0.12).level, 'normal');
+  assert.equal(getCorrosionStatus(-0.12).label, 'Normal');
   assert.equal(getCorrosionStatus(0).level, 'normal');
-  assert.equal(getCorrosionStatus(2.49).level, 'normal');
-  assert.equal(getCorrosionStatus(2.5).level, 'warning');
+  assert.equal(getCorrosionStatus(1.99).level, 'normal');
+  assert.equal(getCorrosionStatus(1.99).label, 'Normal');
+
+  assert.equal(getCorrosionStatus(2.0).level, 'warning');
+  assert.equal(getCorrosionStatus(2.0).label, 'Early-to-Moderate Corrosion');
+  assert.equal(getCorrosionStatus(3.5).level, 'warning');
   assert.equal(getCorrosionStatus(5.0).level, 'warning');
+  assert.equal(getCorrosionStatus(5.0).label, 'Early-to-Moderate Corrosion');
+
   assert.equal(getCorrosionStatus(5.01).level, 'critical');
+  assert.equal(getCorrosionStatus(5.01).label, 'Critical');
   assert.equal(getCorrosionStatus(6.4).label, 'Critical');
 });
 
-test('formatImageSrc handles raw base64, data URIs, local paths, and empty values', () => {
+test('formatImageSrc handles raw base64, data URIs, local paths, URLs, and empty values', () => {
   assert.equal(formatImageSrc(''), null);
   assert.equal(formatImageSrc('   '), null);
   assert.equal(formatImageSrc(null), null);
@@ -46,10 +62,6 @@ test('formatImageSrc handles raw base64, data URIs, local paths, and empty value
   assert.equal(
     formatImageSrc('https://xyzcompany.supabase.co/storage/v1/object/public/enclosure/frame-1.jpg'),
     'https://xyzcompany.supabase.co/storage/v1/object/public/enclosure/frame-1.jpg'
-  );
-  assert.equal(
-    formatImageSrc('http://example.com/capture.jpg'),
-    'http://example.com/capture.jpg'
   );
   assert.equal(
     formatImageSrc('/9j/4AAQ\nSkZJRg=='),
@@ -83,14 +95,37 @@ test('formatTimestamp formats 10-digit Unix seconds properly', () => {
   assert.match(formatted.shortTime, /^\d{2}:\d{2}$/);
 });
 
-test('filterEnclosureLogs filters by motion status', () => {
+test('filterEnclosureLogs filters by motion, manual, probe_sweep, and scheduled triggers', () => {
   const sample = createSampleLogs();
   assert.equal(sample.length, 20);
-  const motionOnly = filterEnclosureLogs(sample, 'motion');
-  const scheduledOnly = filterEnclosureLogs(sample, 'scheduled');
+  const nonMotion = sample.filter((e) => !e.motion);
+  const manualId = nonMotion[0].id;
+  const sweepId = nonMotion[1].id;
+  const manualIds = new Set([manualId]);
+  const probeSweepIds = new Set([sweepId]);
+
+  const motionOnly = filterEnclosureLogs(sample, 'motion', manualIds, probeSweepIds);
+  const manualOnly = filterEnclosureLogs(sample, 'manual', manualIds, probeSweepIds);
+  const sweepOnly = filterEnclosureLogs(sample, 'probe_sweep', manualIds, probeSweepIds);
+  const scheduledOnly = filterEnclosureLogs(sample, 'scheduled', manualIds, probeSweepIds);
+
+  assert.equal(manualOnly.length, 1);
+  assert.equal(manualOnly[0].id, manualId);
+  assert.equal(getLogTrigger(manualOnly[0], manualIds, probeSweepIds), 'manual');
+
+  assert.equal(sweepOnly.length, 1);
+  assert.equal(sweepOnly[0].id, sweepId);
+  assert.equal(getLogTrigger(sweepOnly[0], manualIds, probeSweepIds), 'probe_sweep');
+
   assert.ok(motionOnly.every((e) => e.motion));
-  assert.ok(scheduledOnly.every((e) => !e.motion));
-  assert.equal(motionOnly.length + scheduledOnly.length, sample.length);
+  assert.ok(scheduledOnly.every((e) => !e.motion && e.id !== manualId && e.id !== sweepId));
+  assert.equal(
+    motionOnly.length + manualOnly.length + sweepOnly.length + scheduledOnly.length,
+    sample.length
+  );
+
+  assert.match(buildTelemetryCsv(manualOnly, manualIds, probeSweepIds), /"Manual Capture"/);
+  assert.match(buildTelemetryCsv(sweepOnly, manualIds, probeSweepIds), /"Probe Sweep"/);
 });
 
 test('createSimulatedEntry increments resistance and drift accurately', () => {
@@ -117,14 +152,14 @@ test('parseBaselineOhms validates positive finite resistance numbers', () => {
   assert.equal(parseBaselineOhms(1.045), 1.045);
 });
 
-test('parseDeviceControl normalizes missing or partial /device_control objects', () => {
+test('parseDeviceControl normalizes missing or partial /device_control objects with supported ESP32 keys only', () => {
   assert.deepEqual(parseDeviceControl(null), {
     flash: false,
     capture_now: false,
     read_sensor_now: false,
   });
   assert.deepEqual(
-    parseDeviceControl({ flash: true, capture_now: 1 }),
+    parseDeviceControl({ flash: true, capture_now: 1, calibrate_baseline: true }),
     {
       flash: true,
       capture_now: true,
@@ -144,7 +179,7 @@ test('calculateCorrosionDriftPct and applyBaselineToLogs compute ((R - R0) / R0)
   assert.equal(recalibrated[0].corrosion_drift_pct, 0);
 });
 
-test('parseLiveStatus parses /live_status fields and handles disconnected probe', () => {
+test('parseLiveStatus parses /live_status fields and enforces null resistance when probe is disconnected', () => {
   assert.equal(parseLiveStatus(null), null);
 
   const connected = parseLiveStatus({
@@ -152,6 +187,8 @@ test('parseLiveStatus parses /live_status fields and handles disconnected probe'
     baseline_ohms: 1.02,
     corrosion_drift_pct: 3.14,
     probe_connected: true,
+    motion: true,
+    device_online: true,
     timestamp: 1733184000,
   });
   assert.deepEqual(connected, {
@@ -159,6 +196,8 @@ test('parseLiveStatus parses /live_status fields and handles disconnected probe'
     baseline_ohms: 1.02,
     corrosion_drift_pct: 3.14,
     probe_connected: true,
+    motion: true,
+    device_online: true,
     timestamp: 1733184000,
   });
 
@@ -167,16 +206,90 @@ test('parseLiveStatus parses /live_status fields and handles disconnected probe'
     baseline_ohms: 1.02,
     corrosion_drift_pct: -0.12,
     probe_connected: false,
+    motion: false,
+    device_online: true,
     timestamp: 1733184002,
   });
   assert.equal(disconnected?.probe_connected, false);
+  assert.equal(disconnected?.resistance_ohms, null);
+  assert.equal(disconnected?.corrosion_drift_pct, null);
   assert.equal(disconnected?.baseline_ohms, 1.02);
-  assert.equal(disconnected?.corrosion_drift_pct, 0);
+
+  const uncalibrated = parseLiveStatus({
+    resistance_ohms: 3.363,
+    baseline_ohms: null,
+    probe_connected: true,
+    timestamp: 1733184005,
+  });
+  assert.equal(uncalibrated?.baseline_ohms, null);
+  assert.equal(uncalibrated?.corrosion_drift_pct, null);
 });
 
-test('calculateCorrosionDriftPct clamps negative values to 0.00%', () => {
+test('isEsp32DeviceOnline detects offline or stale heartbeat devices accurately', () => {
+  const nowSec = 1796241200;
+  assert.equal(isEsp32DeviceOnline(null, nowSec), false);
+  assert.equal(
+    isEsp32DeviceOnline(
+      {
+        resistance_ohms: 3.36,
+        baseline_ohms: 3.35,
+        corrosion_drift_pct: 0.3,
+        probe_connected: true,
+        motion: false,
+        device_online: true,
+        timestamp: nowSec - 10,
+      },
+      nowSec
+    ),
+    true
+  );
+  assert.equal(
+    isEsp32DeviceOnline(
+      {
+        resistance_ohms: 3.36,
+        baseline_ohms: 3.35,
+        corrosion_drift_pct: 0.3,
+        probe_connected: true,
+        motion: false,
+        device_online: true,
+        timestamp: nowSec - 60,
+      },
+      nowSec
+    ),
+    false
+  );
+  assert.equal(
+    isEsp32DeviceOnline(
+      {
+        resistance_ohms: 3.36,
+        baseline_ohms: 3.35,
+        corrosion_drift_pct: 0.3,
+        probe_connected: true,
+        motion: false,
+        device_online: false,
+        timestamp: nowSec - 2,
+      },
+      nowSec
+    ),
+    false
+  );
+});
+
+test('getValidHistoricalLogs excludes invalid 0-ohm entries from chart plotting', () => {
+  const sample = createSampleLogs().slice(0, 3);
+  sample[1] = { ...sample[1], resistance_ohms: 0, corrosion_drift_pct: 0 };
+  const valid = getValidHistoricalLogs(sample);
+  assert.equal(valid.length, 2);
+  assert.ok(valid.every((entry) => entry.resistance_ohms > 0));
+});
+
+test('calculateCorrosionDriftPct clamps negative values and prevents division by zero or invalid inputs', () => {
   assert.equal(calculateCorrosionDriftPct(1.04, 1.05), 0);
   assert.equal(calculateCorrosionDriftPct(1.0, null, -0.12), 0);
+  assert.equal(calculateCorrosionDriftPct(3.5, 0), 0);
+  assert.equal(calculateCorrosionDriftPct(3.5, -1.0), 0);
+  assert.equal(calculateCorrosionDriftPct(0, 3.5), 0);
+  assert.equal(calculateCorrosionDriftPct(Number.NaN, 3.5), 0);
 });
 
 test('computeAverageResistance and isValidCalibrationReading validate and average 5 samples', () => {
@@ -184,18 +297,22 @@ test('computeAverageResistance and isValidCalibrationReading validate and averag
     isValidCalibrationReading({
       resistance_ohms: 1.045,
       baseline_ohms: null,
-      corrosion_drift_pct: 0,
+      corrosion_drift_pct: null,
       probe_connected: true,
+      motion: false,
+      device_online: true,
       timestamp: 1733184000,
     }),
     true
   );
   assert.equal(
     isValidCalibrationReading({
-      resistance_ohms: 1.045,
+      resistance_ohms: null,
       baseline_ohms: null,
-      corrosion_drift_pct: 0,
+      corrosion_drift_pct: null,
       probe_connected: false,
+      motion: false,
+      device_online: true,
       timestamp: 1733184000,
     }),
     false
@@ -204,8 +321,10 @@ test('computeAverageResistance and isValidCalibrationReading validate and averag
     isValidCalibrationReading({
       resistance_ohms: 0,
       baseline_ohms: null,
-      corrosion_drift_pct: 0,
+      corrosion_drift_pct: null,
       probe_connected: true,
+      motion: false,
+      device_online: true,
       timestamp: 1733184000,
     }),
     false
@@ -215,3 +334,196 @@ test('computeAverageResistance and isValidCalibrationReading validate and averag
   assert.equal(avg, 1.0454);
   assert.equal(computeAverageResistance([]), null);
 });
+
+test('tryCollectCalibrationSample collects 5 valid unique-timestamp readings and rejects invalid or duplicate snapshots', () => {
+  const initialTs = 1790000000;
+  let collector = createCalibrationCollector(initialTs);
+
+  // Reject pre-calibration snapshot with same timestamp
+  let step = tryCollectCalibrationSample(collector, {
+    resistance_ohms: 3.48,
+    baseline_ohms: null,
+    corrosion_drift_pct: 0,
+    probe_connected: true,
+    motion: false,
+    device_online: true,
+    timestamp: initialTs,
+  });
+  assert.equal(step.outcome, 'ignored_duplicate');
+  assert.equal(step.next.samples.length, 0);
+
+  // Reject disconnected probe
+  step = tryCollectCalibrationSample(step.next, {
+    resistance_ohms: 3.48,
+    baseline_ohms: null,
+    corrosion_drift_pct: 0,
+    probe_connected: false,
+    motion: false,
+    device_online: true,
+    timestamp: initialTs + 3,
+  });
+  assert.equal(step.outcome, 'ignored_invalid');
+  assert.equal(step.next.samples.length, 0);
+
+  // Reject non-positive resistance or invalid timestamp
+  step = tryCollectCalibrationSample(step.next, {
+    resistance_ohms: 0,
+    baseline_ohms: null,
+    corrosion_drift_pct: 0,
+    probe_connected: true,
+    motion: false,
+    device_online: true,
+    timestamp: initialTs + 6,
+  });
+  assert.equal(step.outcome, 'ignored_invalid');
+
+  // Collect 1st valid reading
+  step = tryCollectCalibrationSample(step.next, {
+    resistance_ohms: 3.48,
+    baseline_ohms: null,
+    corrosion_drift_pct: 0,
+    probe_connected: true,
+    motion: false,
+    device_online: true,
+    timestamp: initialTs + 3,
+  });
+  assert.equal(step.outcome, 'collected');
+  assert.equal(step.next.samples.length, 1);
+
+  // Duplicate timestamp snapshot must NOT be counted twice
+  step = tryCollectCalibrationSample(step.next, {
+    resistance_ohms: 3.49,
+    baseline_ohms: null,
+    corrosion_drift_pct: 0,
+    probe_connected: true,
+    motion: true,
+    device_online: true,
+    timestamp: initialTs + 3,
+  });
+  assert.equal(step.outcome, 'ignored_duplicate');
+  assert.equal(step.next.samples.length, 1);
+
+  // Collect readings 2..5 with distinct timestamps
+  const nextReadings = [
+    { ts: initialTs + 6, r: 3.49 },
+    { ts: initialTs + 9, r: 3.5 },
+    { ts: initialTs + 12, r: 3.47 },
+    { ts: initialTs + 15, r: 3.51 },
+  ];
+  for (let i = 0; i < nextReadings.length; i++) {
+    step = tryCollectCalibrationSample(step.next, {
+      resistance_ohms: nextReadings[i].r,
+      baseline_ohms: null,
+      corrosion_drift_pct: 0,
+      probe_connected: true,
+      motion: false,
+      device_online: true,
+      timestamp: nextReadings[i].ts,
+    });
+    if (i < nextReadings.length - 1) {
+      assert.equal(step.outcome, 'collected');
+      assert.equal(step.averageOhms, null);
+    } else {
+      assert.equal(step.outcome, 'completed');
+      assert.equal(step.next.samples.length, 5);
+      assert.equal(typeof step.averageOhms, 'number');
+      assert.equal(step.averageOhms, 3.49);
+    }
+  }
+});
+
+test('findManualCaptureMatch matches incoming capture even if radar motion is active and ignores baseline or probe_sweep entries', () => {
+  const baseTs = 1796252000;
+  const baselineIds = new Set(['old-1']);
+
+  const logs = parseEnclosureSnapshot(
+    {
+      'old-1': {
+        timestamp: baseTs - 30,
+        motion: false,
+        resistance_ohms: 3.6,
+        corrosion_drift_pct: 0.2,
+        image: '/9j/old',
+      },
+      'sweep-1': {
+        timestamp: baseTs + 1,
+        motion: false,
+        trigger: 'probe_sweep',
+        resistance_ohms: 3.61,
+        corrosion_drift_pct: 0.3,
+        image: '',
+      },
+      'motion-capture': {
+        timestamp: baseTs + 2,
+        motion: true,
+        resistance_ohms: 3.612,
+        corrosion_drift_pct: 0.35,
+        image: '/9j/manualmotion',
+      },
+    },
+    20
+  );
+
+  // When motion happened during manual capture, still match the new image entry
+  const matchedMotion = findManualCaptureMatch(logs, baselineIds, baseTs);
+  assert.equal(matchedMotion?.id, 'motion-capture');
+
+  // When both a motion entry and a non-motion image entry arrive, prefer the non-motion image entry
+  const withCleanCapture = [
+    {
+      id: 'clean-capture',
+      timestamp: baseTs + 3,
+      motion: false,
+      trigger: 'scheduled' as const,
+      resistance_ohms: 3.613,
+      corrosion_drift_pct: 0.36,
+      image: '/9j/cleancapture',
+    },
+    ...logs,
+  ];
+  const matchedClean = findManualCaptureMatch(withCleanCapture, baselineIds, baseTs);
+  assert.equal(matchedClean?.id, 'clean-capture');
+});
+
+test('buildCommandLogPayload builds probe_sweep and manual fallback entries from live_status', () => {
+  const sweepPayload = buildCommandLogPayload(
+    'probe_sweep',
+    {
+      resistance_ohms: 3.636,
+      baseline_ohms: null,
+      corrosion_drift_pct: null,
+      probe_connected: true,
+      motion: false,
+      device_online: true,
+      timestamp: 1796252100,
+    },
+    3.6,
+    1796252095
+  );
+  assert.equal(sweepPayload.trigger, 'probe_sweep');
+  assert.equal(sweepPayload.motion, false);
+  assert.equal(sweepPayload.resistance_ohms, 3.636);
+  assert.equal(sweepPayload.corrosion_drift_pct, 1);
+  assert.equal(sweepPayload.timestamp, 1796252100);
+  assert.equal(sweepPayload.image, '');
+
+  const disconnectedPayload = buildCommandLogPayload(
+    'manual',
+    {
+      resistance_ohms: null,
+      baseline_ohms: 3.6,
+      corrosion_drift_pct: null,
+      probe_connected: false,
+      motion: false,
+      device_online: true,
+      timestamp: 1796252105,
+    },
+    3.6,
+    1796252105
+  );
+  assert.equal(disconnectedPayload.trigger, 'manual');
+  assert.equal(disconnectedPayload.resistance_ohms, 0);
+  assert.equal(disconnectedPayload.corrosion_drift_pct, 0);
+});
+
+

@@ -1,10 +1,12 @@
-import { useState, useEffect } from 'react';
-import { CameraOff, Maximize2, ShieldAlert, CheckCircle2, Clock } from 'lucide-react';
+import { memo, useState, useEffect } from 'react';
+import { Camera, CameraOff, Maximize2, ShieldAlert, CheckCircle2, Clock } from 'lucide-react';
 import {
   type EnclosureLog,
   formatImageSrc,
   formatTimestamp,
   getCorrosionStatus,
+  getLogTrigger,
+  isValidResistanceReading,
 } from '../utils/telemetry';
 
 interface LatestCaptureCardProps {
@@ -12,7 +14,10 @@ interface LatestCaptureCardProps {
   onExpandImage: (log: EnclosureLog) => void;
 }
 
-export function LatestCaptureCard({ latestLog, onExpandImage }: LatestCaptureCardProps) {
+export const LatestCaptureCard = memo(function LatestCaptureCard({
+  latestLog,
+  onExpandImage,
+}: LatestCaptureCardProps) {
   const [imageFailed, setImageFailed] = useState(false);
 
   const imageSrc = latestLog ? formatImageSrc(latestLog.image) : null;
@@ -22,7 +27,12 @@ export function LatestCaptureCard({ latestLog, onExpandImage }: LatestCaptureCar
   }, [imageSrc]);
 
   const formattedTime = latestLog ? formatTimestamp(latestLog.timestamp) : null;
-  const corrosion = latestLog ? getCorrosionStatus(latestLog.corrosion_drift_pct) : null;
+  const trigger = latestLog ? getLogTrigger(latestLog) : null;
+  const hasValidResistance = latestLog
+    ? isValidResistanceReading(latestLog.resistance_ohms)
+    : false;
+  const corrosion =
+    latestLog && hasValidResistance ? getCorrosionStatus(latestLog.corrosion_drift_pct) : null;
   const showImage = Boolean(imageSrc && !imageFailed);
 
   return (
@@ -44,21 +54,31 @@ export function LatestCaptureCard({ latestLog, onExpandImage }: LatestCaptureCar
           </p>
         </div>
 
-        {latestLog ? (
+        {latestLog && trigger ? (
           <span
             data-testid="latest-motion-badge"
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border whitespace-nowrap shrink-0 ${
-              latestLog.motion
-                ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70'
-                : 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70'
+              trigger === 'manual'
+                ? 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800/70'
+                : trigger === 'motion'
+                  ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70'
+                  : 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70'
             }`}
           >
-            {latestLog.motion ? (
+            {trigger === 'manual' ? (
+              <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+            ) : trigger === 'motion' ? (
               <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" />
             ) : (
               <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
             )}
-            <span>{latestLog.motion ? 'Motion Detected' : 'Scheduled Check'}</span>
+            <span>
+              {trigger === 'manual'
+                ? 'Manual Capture'
+                : trigger === 'motion'
+                  ? 'Motion Detected'
+                  : 'Scheduled Check'}
+            </span>
           </span>
         ) : (
           <span
@@ -138,23 +158,27 @@ export function LatestCaptureCard({ latestLog, onExpandImage }: LatestCaptureCar
           <div>
             <dt className="text-slate-500 dark:text-slate-400">Trigger Source</dt>
             <dd className="mt-1 font-medium text-slate-900 dark:text-slate-100">
-              {latestLog
-                ? latestLog.motion
+              {trigger === 'manual'
+                ? 'Manual Capture (capture_now)'
+                : trigger === 'motion'
                   ? 'RCWL-0516 Radar'
-                  : 'Scheduled Interval'
-                : '—'}
+                  : trigger === 'scheduled'
+                    ? 'Scheduled Interval'
+                    : '—'}
             </dd>
           </div>
           <div className="col-span-2 sm:col-span-1">
             <dt className="text-slate-500 dark:text-slate-400">Probe State</dt>
             <dd className="mt-1 font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100">
-              {latestLog && corrosion
+              {latestLog && hasValidResistance && corrosion
                 ? `${latestLog.resistance_ohms.toFixed(3)} Ω · ${corrosion.label}`
-                : '—'}
+                : latestLog
+                  ? 'Probe Open / Invalid'
+                  : '—'}
             </dd>
           </div>
         </dl>
       </div>
     </section>
   );
-}
+});
