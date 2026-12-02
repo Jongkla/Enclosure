@@ -1,0 +1,96 @@
+import { Sun, Moon } from 'lucide-react';
+import type { ConnectionStatus } from '../utils/telemetry';
+
+interface TopNavProps {
+  connectionStatus: ConnectionStatus;
+  isDark: boolean;
+  onToggleTheme: () => void;
+}
+
+export function TopNav({ connectionStatus, isDark, onToggleTheme }: TopNavProps) {
+  const isOnline = connectionStatus === 'online';
+
+  return (
+    <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0B0F17]/95 backdrop-blur-sm">
+      <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
+        <a
+          href="#top"
+          className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-sky-500 rounded-sm"
+        >
+          EnclosureGuard
+        </a>
+
+        <nav
+          aria-label="Dashboard sections"
+          className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400"
+        >
+          <a
+            href="#capture-section"
+            className="hover:text-slate-900 dark:hover:text-slate-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+          >
+            Capture
+          </a>
+          <a
+            href="#corrosion-section"
+            className="hover:text-slate-900 dark:hover:text-slate-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+          >
+            Corrosion
+          </a>
+          <a
+            href="#controls-section"
+            className="hover:text-slate-900 dark:hover:text-slate-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+          >
+            Controls
+          </a>
+          <a
+            href="#telemetry-section"
+            className="hover:text-slate-900 dark:hover:text-slate-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+          >
+            Telemetry Log
+          </a>
+        </nav>
+
+        <div className="flex items-center gap-3 shrink-0">
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="connection-status-badge"
+            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-md text-xs font-medium border whitespace-nowrap shrink-0 ${
+              isOnline
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70'
+                : 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/70'
+            }`}
+          >
+            <span
+              aria-hidden="true"
+              className={`w-2 h-2 rounded-full ${
+                isOnline ? 'bg-emerald-500' : 'bg-amber-500'
+              }`}
+            />
+            <span>{isOnline ? 'Online' : 'Waiting for Data'}</span>
+          </div>
+
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
+            data-testid="theme-toggle-btn"
+            className="inline-flex items-center justify-center gap-2 h-9 px-3 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 cursor-pointer"
+          >
+            {isDark ? (
+              <>
+                <Sun className="w-4 h-4" aria-hidden="true" />
+                <span className="hidden sm:inline">Light</span>
+              </>
+            ) : (
+              <>
+                <Moon className="w-4 h-4" aria-hidden="true" />
+                <span className="hidden sm:inline">Dark</span>
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+}
