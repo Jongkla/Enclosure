@@ -54,6 +54,10 @@ interface CorrosionMonitorProps {
   calibrationProgress: number;
   calibrationMessage?: string | null;
   calibrationNotice?: CalibrationNotice | null;
+  canCalibrate?: boolean;
+  calibrationDisableReason?: string | null;
+  probeStartupFailed?: boolean;
+  isHistoricalStale?: boolean;
   onStartCalibration: () => void;
   onCancelCalibration: () => void;
   connectionStatus: ConnectionStatus;
@@ -80,6 +84,10 @@ export const CorrosionMonitor = memo(function CorrosionMonitor({
   calibrationProgress,
   calibrationMessage = null,
   calibrationNotice = null,
+  canCalibrate = true,
+  calibrationDisableReason = null,
+  probeStartupFailed = false,
+  isHistoricalStale = false,
   onStartCalibration,
   onCancelCalibration,
   connectionStatus,
@@ -206,12 +214,12 @@ export const CorrosionMonitor = memo(function CorrosionMonitor({
             {activeLiveStatus
               ? `Last Sensor Update: ${
                   liveUpdatedTime ? liveUpdatedTime.full : 'Awaiting timestamp'
-                }${connectionStatus === 'offline' ? ' · Heartbeat Stale (ESP32 Offline)' : ''}${
-                  activeLiveStatus.motion ? ' · Radar Motion Active' : ''
-                }`
+                }${isHistoricalStale ? ' · Historical / Stale' : ''}${
+                  connectionStatus === 'offline' ? ' · Heartbeat Stale (ESP32 Offline)' : ''
+                }${activeLiveStatus.motion ? ' · Radar Motion Active' : ''}`
               : `Serpentine copper ER probe · Drift ((R − R₀) / R₀) × 100 · Last Update: ${
                   liveUpdatedTime ? liveUpdatedTime.full : 'Awaiting reading'
-                }`}
+                }${isHistoricalStale && liveUpdatedTime ? ' · Historical / Stale' : ''}`}
           </p>
         </div>
 
@@ -259,7 +267,8 @@ export const CorrosionMonitor = memo(function CorrosionMonitor({
                   <button
                     type="button"
                     onClick={onStartCalibration}
-                    disabled={isProbeDisconnected || isCalibrationActive}
+                    disabled={!canCalibrate || isProbeDisconnected || isCalibrationActive}
+                    title={calibrationDisableReason ?? undefined}
                     data-testid="calibrate-baseline-btn"
                     className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
@@ -339,6 +348,14 @@ export const CorrosionMonitor = memo(function CorrosionMonitor({
                       }`
                     : 'Original Baseline R₀: Not calibrated — confirm uncorroded probe before calibrating'}
                 </p>
+                {probeStartupFailed && (
+                  <p className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>
+                      Startup probe check failed — calibration requires 5 fresh valid current-session readings.
+                    </span>
+                  </p>
+                )}
                 {calibrationNotice && (
                   <p
                     role={calibrationNotice.type === 'success' ? 'status' : 'alert'}

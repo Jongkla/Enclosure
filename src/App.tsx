@@ -22,11 +22,9 @@ import {
   BASELINE_SAMPLE_TARGET,
   COMMAND_TIMEOUT_MS,
   DEFAULT_DEVICE_CONTROL,
-  ESP32_HEARTBEAT_TIMEOUT_SEC,
   parseEnclosureSnapshot,
   parseBaselineOhms,
   parseDeviceControl,
-  isEsp32DeviceOnline,
   formatTimestamp,
   formatImageSrc,
   createSampleLogs,
@@ -37,7 +35,9 @@ import {
   findManualCaptureMatch,
   buildCommandLogPayload,
 } from './utils/telemetry';
+import { useDeviceDiagnostics } from './hooks/useDeviceDiagnostics';
 import { TopNav } from './components/TopNav';
+import { SystemDiagnosticsCard } from './components/SystemDiagnosticsCard';
 import { LatestCaptureCard } from './components/LatestCaptureCard';
 import { CorrosionMonitor, type CalibrationNotice } from './components/CorrosionMonitor';
 import { RemoteControlPanel, type CommandFeedback } from './components/RemoteControlPanel';
@@ -91,10 +91,8 @@ export default function App() {
   const [calibrationMessage, setCalibrationMessage] = useState<string | null>(null);
   const [calibrationNotice, setCalibrationNotice] = useState<CalibrationNotice | null>(null);
 
-  const [firebaseConnected, setFirebaseConnected] = useState(false);
   const [firebaseError, setFirebaseError] = useState<string | null>(null);
   const [selectedLog, setSelectedLog] = useState<EnclosureLog | null>(null);
-  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [manualCaptureIds, setManualCaptureIds] = useState<string[]>(() =>
     loadStoredIds(MANUAL_CAPTURE_STORAGE_KEY)
   );
@@ -190,6 +188,42 @@ export default function App() {
     }
   }, []);
 
+  const handleDiagnosticSessionChange = useCallback(
+    (newSessionId: string) => {
+      const wasCalibrating = calibrationActiveRef.current;
+      calibrationActiveRef.current = false;
+      collectorRef.current = createCalibrationCollector(0, newSessionId);
+
+      if (wasCalibrating) {
+        setCalibrationStatus('idle');
+        setCalibrationProgress(0);
+        setCalibrationMessage(null);
+        setCalibrationNotice({
+          type: 'error',
+          message:
+            'Calibration interrupted: ESP32 started a new diagnostic session — pending samples cleared.',
+        });
+      }
+
+      clearManualCaptureGraceTimer();
+      clearProbeSweepDelayTimer();
+      manualCaptureWindowRef.current.active = false;
+      pendingSinceRef.current = {};
+      setTimedOutCommand(null);
+    },
+    [clearManualCaptureGraceTimer, clearProbeSweepDelayTimer]
+  );
+
+  const diagnostics = useDeviceDiagnostics({
+    liveStatus,
+    onSessionChange: handleDiagnosticSessionChange,
+  });
+  const {
+    capabilities,
+    health: diagnosticHealth,
+    freshness: diagnosticFreshness,
+  } = diagnostics;
+
   useEffect(() => {
     const root = document.documentElement;
     if (isDark) {
@@ -198,14 +232,6 @@ export default function App() {
       root.classList.remove('dark');
     }
   }, [isDark]);
-
-  // Periodically advance clock so stale /live_status heartbeats mark ESP32 offline automatically
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setNowSec(Math.floor(Date.now() / 1000));
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, []);
 
   // Listen to /enclosure_logs, /device_config/baseline_ohms, and /device_control
   // (/live_status is listened to directly inside CorrosionMonitor via onValue)
@@ -223,7 +249,6 @@ export default function App() {
         const parsed = parseEnclosureSnapshot(rawVal, 20);
         rawLogsRef.current = parsed;
         setRawLogs(parsed);
-        setFirebaseConnected(true);
         setFirebaseError(null);
 
         const win = manualCaptureWindowRef.current;
@@ -271,7 +296,6 @@ export default function App() {
         const parsedBaseline = parseBaselineOhms(snapshot.val());
         baselineOhmsRef.current = parsedBaseline;
         setBaselineOhms(parsedBaseline);
-        setFirebaseConnected(true);
       },
       (error) => {
         setFirebaseError(
@@ -440,7 +464,6 @@ export default function App() {
 
         prevControlRef.current = nextControl;
         setDeviceControl(nextControl);
-        setFirebaseConnected(true);
       },
       (error) => {
         setFirebaseError(error.message || 'Unable to read /device_control from Firebase RTDB.');
@@ -497,19 +520,23 @@ export default function App() {
     if (!isFirebaseConfigured) {
       return 'waiting';
     }
-    if (!firebaseConnected && liveStatus === null && rawLogs.length === 0) {
-      return 'waiting';
+    if (
+      capabilities.status === 'ready' ||
+      capabilities.status === 'degraded' ||
+      capabilities.status === 'checking' ||
+      capabilities.status === 'waiting_verification'
+    ) {
+      return 'online';
     }
-    return isEsp32DeviceOnline(liveStatus, nowSec, ESP32_HEARTBEAT_TIMEOUT_SEC)
-      ? 'online'
-      : 'offline';
-  }, [firebaseConnected, liveStatus, rawLogs.length, nowSec]);
+    if (capabilities.status === 'offline' || capabilities.status === 'firebase_disconnected') {
+      return 'offline';
+    }
+    return 'waiting';
+  }, [capabilities.status]);
 
   const handleLiveStatusUpdate = useCallback((parsedLive: LiveStatusData | null) => {
     liveStatusRef.current = parsedLive;
     setLiveStatus(parsedLive);
-    setFirebaseConnected(true);
-    setNowSec(Math.floor(Date.now() / 1000));
   }, []);
 
   const handleCorrosionFirebaseError = useCallback((message: string) => {
@@ -573,6 +600,36 @@ export default function App() {
         return;
       }
 
+      if (!capabilities.firebaseConnected || !capabilities.heartbeatFresh || !capabilities.diagnosticsComplete) {
+        setCommandFeedback({
+          type: 'error',
+          message:
+            capabilities.lockReason ??
+            'Hardware controls are locked until system diagnostics complete.',
+        });
+        return;
+      }
+
+      if (key === 'capture_now' && !capabilities.canManualCapture) {
+        setCommandFeedback({
+          type: 'error',
+          message:
+            capabilities.captureDisableReason ??
+            'Manual Capture is disabled until camera diagnostic image verification passes.',
+        });
+        return;
+      }
+
+      if (key === 'read_sensor_now' && !capabilities.canProbeSweep) {
+        setCommandFeedback({
+          type: 'error',
+          message:
+            capabilities.probeSweepDisableReason ??
+            'Probe Sweep is disabled because the INA219 sensor check failed.',
+        });
+        return;
+      }
+
       setFirebaseError(null);
       setTimedOutCommand(null);
       setCommandFeedback(null);
@@ -611,6 +668,7 @@ export default function App() {
     [
       deviceControl,
       timedOutCommand,
+      capabilities,
       recordManualCaptureId,
       recordProbeSweepId,
       clearManualCaptureGraceTimer,
@@ -621,6 +679,16 @@ export default function App() {
     const nextFlash = !deviceControl.flash;
     if (!isFirebaseConfigured || !database) {
       setDeviceControl((prev) => ({ ...prev, flash: nextFlash }));
+      return;
+    }
+
+    if (!capabilities.canFlash) {
+      setCommandFeedback({
+        type: 'error',
+        message:
+          capabilities.lockReason ??
+          'Flash LED control is locked until system diagnostics complete.',
+      });
       return;
     }
 
@@ -635,7 +703,7 @@ export default function App() {
     } finally {
       setIsUpdatingFlash(false);
     }
-  }, [deviceControl.flash]);
+  }, [deviceControl.flash, capabilities.canFlash, capabilities.lockReason]);
 
   const handleCaptureNow = useCallback(() => {
     void dispatchCommand('capture_now');
@@ -665,43 +733,120 @@ export default function App() {
       return;
     }
 
-    collectorRef.current = createCalibrationCollector(liveStatus?.timestamp ?? 0);
+    if (!capabilities.canCalibrate || !diagnosticHealth) {
+      setCalibrationStatus('error');
+      setCalibrationProgress(0);
+      setCalibrationMessage(null);
+      setCalibrationNotice({
+        type: 'error',
+        message:
+          capabilities.calibrationDisableReason ??
+          'Cannot calibrate baseline until diagnostics complete and a valid current-session reading arrives.',
+      });
+      return;
+    }
+
+    collectorRef.current = createCalibrationCollector(
+      liveStatus?.timestamp ?? 0,
+      diagnosticHealth.session_id,
+      diagnostics.serverNowMs
+    );
     calibrationActiveRef.current = true;
     setCalibrationStatus('collecting');
     setCalibrationProgress(0);
     setCalibrationNotice(null);
     setCalibrationMessage(`Waiting for 5 distinct valid readings (0/${BASELINE_SAMPLE_TARGET})...`);
-  }, [calibrationStatus, liveStatus?.timestamp]);
+  }, [
+    calibrationStatus,
+    capabilities.canCalibrate,
+    capabilities.calibrationDisableReason,
+    diagnosticHealth,
+    diagnostics.serverNowMs,
+    liveStatus?.timestamp,
+  ]);
 
   const handleCancelCalibration = useCallback(() => {
     calibrationActiveRef.current = false;
-    collectorRef.current = createCalibrationCollector(0);
+    collectorRef.current = createCalibrationCollector(0, diagnosticHealth?.session_id ?? null);
     setCalibrationStatus('idle');
     setCalibrationProgress(0);
     setCalibrationMessage(null);
     setCalibrationNotice(null);
-  }, []);
+  }, [diagnosticHealth?.session_id]);
 
-  // Collect 5 valid, distinct-timestamp /live_status samples on the website and save average to /device_config/baseline_ohms
+  // Collect 5 valid, current-session /live_status samples on the website and save average to /device_config/baseline_ohms
   useEffect(() => {
-    if (calibrationStatus !== 'collecting' || !calibrationActiveRef.current || !liveStatus) {
+    if (calibrationStatus !== 'collecting' || !calibrationActiveRef.current) {
+      return;
+    }
+
+    if (
+      !capabilities.firebaseConnected ||
+      !capabilities.heartbeatFresh ||
+      !capabilities.diagnosticsComplete ||
+      !diagnosticHealth ||
+      diagnosticHealth.ina219 !== 'pass'
+    ) {
+      calibrationActiveRef.current = false;
+      collectorRef.current = createCalibrationCollector(0, diagnosticHealth?.session_id ?? null);
+      setCalibrationStatus('idle');
+      setCalibrationProgress(0);
+      setCalibrationMessage(null);
+      setCalibrationNotice({
+        type: 'error',
+        message:
+          'Calibration cleared: Firebase connection, device heartbeat, or INA219 health was interrupted.',
+      });
+      return;
+    }
+
+    if (
+      collectorRef.current.sessionId &&
+      collectorRef.current.sessionId !== diagnosticHealth.session_id
+    ) {
+      calibrationActiveRef.current = false;
+      collectorRef.current = createCalibrationCollector(0, diagnosticHealth.session_id);
+      setCalibrationStatus('idle');
+      setCalibrationProgress(0);
+      setCalibrationMessage(null);
+      setCalibrationNotice({
+        type: 'error',
+        message: 'Calibration cleared: diagnostic session changed — pending samples discarded.',
+      });
+      return;
+    }
+
+    if (!liveStatus) {
       return;
     }
 
     const { next, outcome, averageOhms } = tryCollectCalibrationSample(
       collectorRef.current,
       liveStatus,
-      BASELINE_SAMPLE_TARGET
+      BASELINE_SAMPLE_TARGET,
+      {
+        activeSessionId: diagnosticHealth.session_id,
+        serverNowMs: diagnostics.serverNowMs,
+      }
     );
 
+    if (outcome === 'ignored_stale_or_wrong_session') {
+      setCalibrationMessage(
+        `Waiting for fresh current-session reading (${collectorRef.current.samples.length}/${BASELINE_SAMPLE_TARGET})...`
+      );
+      return;
+    }
+
     if (outcome === 'ignored_invalid') {
+      collectorRef.current = next;
+      setCalibrationProgress(0);
       if (!liveStatus.probe_connected) {
         setCalibrationMessage(
-          `Probe disconnected — ignoring invalid reading (${collectorRef.current.samples.length}/${BASELINE_SAMPLE_TARGET})`
+          `Probe disconnected — partial samples cleared (0/${BASELINE_SAMPLE_TARGET}).`
         );
       } else {
         setCalibrationMessage(
-          `Invalid resistance reading ignored (${collectorRef.current.samples.length}/${BASELINE_SAMPLE_TARGET})`
+          `Invalid resistance reading — partial samples cleared (0/${BASELINE_SAMPLE_TARGET}).`
         );
       }
       return;
@@ -726,7 +871,7 @@ export default function App() {
     calibrationActiveRef.current = false;
 
     if (averageOhms === null || !Number.isFinite(averageOhms) || averageOhms <= 0) {
-      collectorRef.current = createCalibrationCollector(0);
+      collectorRef.current = createCalibrationCollector(0, diagnosticHealth.session_id);
       setCalibrationProgress(0);
       setCalibrationStatus('error');
       setCalibrationMessage(null);
@@ -749,7 +894,7 @@ export default function App() {
           throw new Error('Firebase Realtime Database is not initialized.');
         }
         await set(ref(database, 'device_config/baseline_ohms'), numericBaseline);
-        collectorRef.current = createCalibrationCollector(0);
+        collectorRef.current = createCalibrationCollector(0, diagnosticHealth.session_id);
         setCalibrationProgress(0);
         setCalibrationStatus('success');
         setCalibrationMessage(null);
@@ -759,7 +904,7 @@ export default function App() {
           message: `Baseline calibrated and saved: ${numericBaseline.toFixed(4)} Ω (5-reading average).`,
         });
       } catch (error) {
-        collectorRef.current = createCalibrationCollector(0);
+        collectorRef.current = createCalibrationCollector(0, diagnosticHealth.session_id);
         setCalibrationProgress(0);
         setCalibrationStatus('error');
         setCalibrationMessage(null);
@@ -773,13 +918,25 @@ export default function App() {
         });
       }
     })();
-  }, [calibrationStatus, liveStatus]);
+  }, [
+    calibrationStatus,
+    liveStatus,
+    capabilities.firebaseConnected,
+    capabilities.heartbeatFresh,
+    capabilities.diagnosticsComplete,
+    diagnosticHealth,
+    diagnostics.serverNowMs,
+  ]);
 
   const handleResetStuckCommand = useCallback(async (key: RemoteCommandKey) => {
     if (!isFirebaseConfigured || !database) {
       setDeviceControl((prev) => ({ ...prev, [key]: false }));
       setTimedOutCommand(null);
       setCommandFeedback(null);
+      return;
+    }
+
+    if (!capabilities.firebaseConnected || !capabilities.heartbeatFresh) {
       return;
     }
 
@@ -799,7 +956,7 @@ export default function App() {
         error instanceof Error ? error.message : `Failed to reset ${key} flag in Firebase.`
       );
     }
-  }, [clearManualCaptureGraceTimer]);
+  }, [clearManualCaptureGraceTimer, capabilities.firebaseConnected, capabilities.heartbeatFresh]);
 
   const handleExpandLog = useCallback((log: EnclosureLog) => {
     setSelectedLog(log);
@@ -834,6 +991,8 @@ export default function App() {
     >
       <TopNav
         connectionStatus={connectionStatus}
+        diagnosticStatus={isFirebaseConfigured ? capabilities.status : undefined}
+        lastHeartbeatMs={isFirebaseConfigured ? (diagnosticHealth?.heartbeat_at ?? null) : null}
         lastHeartbeatSec={liveStatus?.timestamp ?? null}
         isDark={isDark}
         onToggleTheme={() => setIsDark((prev) => !prev)}
@@ -900,9 +1059,26 @@ export default function App() {
           </div>
         )}
 
+        <SystemDiagnosticsCard
+          isFirebaseConfigured={isFirebaseConfigured}
+          health={diagnosticHealth}
+          decodedImage={diagnostics.decodedImage}
+          cameraDecodeStatus={diagnostics.cameraDecodeStatus}
+          cameraDecodeError={diagnostics.cameraDecodeError}
+          freshness={diagnosticFreshness}
+          progress={diagnostics.progress}
+          capabilities={capabilities}
+          healthError={diagnostics.healthError}
+          captureError={diagnostics.captureError}
+        />
+
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
           <div className="lg:col-span-5 flex flex-col">
-            <LatestCaptureCard latestLog={latestVisualLog} onExpandImage={handleExpandLog} />
+            <LatestCaptureCard
+              latestLog={latestVisualLog}
+              isHistoricalStale={capabilities.isHistoricalStale}
+              onExpandImage={handleExpandLog}
+            />
           </div>
           <div className="lg:col-span-7 flex flex-col">
             <CorrosionMonitor
@@ -916,6 +1092,10 @@ export default function App() {
               calibrationProgress={calibrationProgress}
               calibrationMessage={calibrationMessage}
               calibrationNotice={calibrationNotice}
+              canCalibrate={capabilities.canCalibrate}
+              calibrationDisableReason={capabilities.calibrationDisableReason}
+              probeStartupFailed={capabilities.probeStartupFailed}
+              isHistoricalStale={capabilities.isHistoricalStale}
               onStartCalibration={handleStartCalibration}
               onCancelCalibration={handleCancelCalibration}
               connectionStatus={connectionStatus}
@@ -927,6 +1107,7 @@ export default function App() {
         <RemoteControlPanel
           control={deviceControl}
           connectionStatus={connectionStatus}
+          capabilities={capabilities}
           isUpdatingFlash={isUpdatingFlash}
           isProbeDisconnected={liveStatus !== null && !liveStatus.probe_connected}
           timedOutCommand={timedOutCommand}
@@ -944,7 +1125,11 @@ export default function App() {
           onResetStuckCommand={handleResetStuckCommand}
         />
 
-        <TelemetryLogTable logs={logs} onPreviewLog={handleExpandLog} />
+        <TelemetryLogTable
+          logs={logs}
+          isHistoricalStale={capabilities.isHistoricalStale}
+          onPreviewLog={handleExpandLog}
+        />
       </main>
 
       <CapturePreviewModal log={selectedLog} onClose={handleCloseModal} />
