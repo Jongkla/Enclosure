@@ -19,6 +19,7 @@ import {
   type RemoteCommandKey,
 } from '../utils/telemetry';
 import type { CalibrationNotice } from './CorrosionMonitor';
+import type { HardwareCapabilities } from '../utils/diagnostics';
 
 export interface CommandFeedback {
   type: 'acknowledged' | 'timeout' | 'error';
@@ -30,6 +31,7 @@ export interface CommandFeedback {
 interface RemoteControlPanelProps {
   control: DeviceControlState;
   connectionStatus: ConnectionStatus;
+  capabilities: HardwareCapabilities;
   isUpdatingFlash: boolean;
   isProbeDisconnected: boolean;
   timedOutCommand: RemoteCommandKey | null;
@@ -50,6 +52,7 @@ interface RemoteControlPanelProps {
 export function RemoteControlPanel({
   control,
   connectionStatus,
+  capabilities,
   isUpdatingFlash,
   isProbeDisconnected,
   timedOutCommand,
@@ -72,6 +75,11 @@ export function RemoteControlPanel({
   const isCalibrationSaving = calibrationStatus === 'saving';
   const isCalibrationActive = isCalibrationCollecting || isCalibrationSaving;
 
+  const canFlash = capabilities.canFlash;
+  const canManualCapture = capabilities.canManualCapture;
+  const canProbeSweep = capabilities.canProbeSweep;
+  const canCalibrate = capabilities.canCalibrate && !isProbeDisconnected;
+
   return (
     <section
       id="controls-section"
@@ -91,12 +99,24 @@ export function RemoteControlPanel({
           </p>
         </div>
 
-        {connectionStatus === 'offline' && (
+        {capabilities.lockReason ? (
+          <span
+            data-testid="controls-lock-badge"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border ${
+              capabilities.status === 'checking' || capabilities.status === 'waiting_verification'
+                ? 'border-sky-200 dark:border-sky-800/70 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300'
+                : 'border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
+            }`}
+          >
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>{capabilities.lockReason}</span>
+          </span>
+        ) : connectionStatus === 'offline' ? (
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>ESP32 offline — commands await device reconnect</span>
+            <span>Device offline / waiting for fresh heartbeat</span>
           </span>
-        )}
+        ) : null}
       </div>
 
       {commandFeedback && (
@@ -131,7 +151,7 @@ export function RemoteControlPanel({
               </button>
             )}
 
-            {commandFeedback.stuckCommand && (
+            {commandFeedback.stuckCommand && capabilities.firebaseConnected && capabilities.heartbeatFresh && (
               <button
                 type="button"
                 onClick={() => onResetStuckCommand(commandFeedback.stuckCommand!)}
@@ -190,16 +210,19 @@ export function RemoteControlPanel({
           </div>
 
           <div className="flex items-center justify-between pt-1">
-            <span className="text-xs text-slate-400 dark:text-slate-500">Toggle output</span>
+            <span className="text-xs text-slate-400 dark:text-slate-500">
+              {canFlash ? 'Toggle output' : 'Locked until ready'}
+            </span>
             <button
               type="button"
               role="switch"
               aria-checked={control.flash}
               aria-label="Toggle Flash LED"
-              disabled={isUpdatingFlash}
+              disabled={isUpdatingFlash || !canFlash}
+              title={capabilities.lockReason ?? undefined}
               onClick={onToggleFlash}
               data-testid="flash-led-switch"
-              className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 disabled:opacity-60 ${
+              className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer ${
                 control.flash
                   ? 'bg-amber-500 border-amber-600 dark:bg-amber-500 dark:border-amber-400'
                   : 'bg-slate-200 border-slate-300 dark:bg-slate-700 dark:border-slate-600'
@@ -222,16 +245,17 @@ export function RemoteControlPanel({
               <span>Manual Capture</span>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Request immediate ESP32-CAM frame
+              {capabilities.captureDisableReason ?? 'Request immediate ESP32-CAM frame'}
             </p>
           </div>
 
           <button
             type="button"
             onClick={onCaptureNow}
-            disabled={isCaptureWaiting}
+            disabled={isCaptureWaiting || !canManualCapture}
+            title={capabilities.captureDisableReason ?? undefined}
             data-testid="capture-now-btn"
-            className={`w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 ${
+            className={`w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 disabled:opacity-45 disabled:cursor-not-allowed ${
               isCaptureWaiting
                 ? 'bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70 cursor-wait'
                 : 'bg-sky-600 hover:bg-sky-700 text-white border border-transparent cursor-pointer'
@@ -259,16 +283,17 @@ export function RemoteControlPanel({
               <span>Probe Sweep</span>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Sample INA219 ER resistance now
+              {capabilities.probeSweepDisableReason ?? 'Sample INA219 ER resistance now'}
             </p>
           </div>
 
           <button
             type="button"
             onClick={onReadSensorNow}
-            disabled={isReadWaiting}
+            disabled={isReadWaiting || !canProbeSweep}
+            title={capabilities.probeSweepDisableReason ?? undefined}
             data-testid="read-sensor-btn"
-            className={`w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 ${
+            className={`w-full inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 disabled:opacity-45 disabled:cursor-not-allowed ${
               isReadWaiting
                 ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70 cursor-wait'
                 : 'border-slate-200 dark:border-slate-700 bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 cursor-pointer'
@@ -315,9 +340,10 @@ export function RemoteControlPanel({
             <button
               type="button"
               onClick={onCalibrateBaseline}
-              disabled={isCalibrationActive || isProbeDisconnected}
+              disabled={isCalibrationActive || !canCalibrate}
+              title={capabilities.calibrationDisableReason ?? undefined}
               data-testid="calibrate-control-btn"
-              className={`flex-1 inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 disabled:opacity-50 ${
+              className={`flex-1 inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 disabled:opacity-45 disabled:cursor-not-allowed ${
                 isCalibrationActive
                   ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70 cursor-wait'
                   : 'border-slate-200 dark:border-slate-700 bg-slate-50 hover:bg-slate-100 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 cursor-pointer'

@@ -23,11 +23,13 @@ import {
 
 interface TelemetryLogTableProps {
   logs: EnclosureLog[];
+  isHistoricalStale?: boolean;
   onPreviewLog: (log: EnclosureLog) => void;
 }
 
 export const TelemetryLogTable = memo(function TelemetryLogTable({
   logs,
+  isHistoricalStale = false,
   onPreviewLog,
 }: TelemetryLogTableProps) {
   const [filter, setFilter] = useState<MotionFilter>('all');
@@ -87,6 +89,7 @@ export const TelemetryLogTable = memo(function TelemetryLogTable({
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             Latest {logs.length} synchronized entries from /enclosure_logs (newest first)
+            {isHistoricalStale && logs.length > 0 ? ' · Historical / Stale view' : ''}
           </p>
         </div>
 

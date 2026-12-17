@@ -29,6 +29,9 @@ export interface LiveStatusData {
   motion: boolean;
   device_online: boolean;
   timestamp: number;
+  session_id: string | null;
+  sample_seq: number | null;
+  sampled_at: number | null;
 }
 
 export const DEFAULT_DEVICE_CONTROL: DeviceControlState = {
@@ -83,8 +86,19 @@ export type CalibrationStatus = 'idle' | 'collecting' | 'saving' | 'success' | '
 
 export interface CalibrationCollectorState {
   initialTimestamp: number;
+  sessionId: string | null;
+  startedAtServerMs: number;
+  lastSampleSeq: number | null;
+  seenSeqKeys: string[];
   timestamps: number[];
   samples: number[];
+}
+
+export interface CalibrationSessionContext {
+  activeSessionId: string;
+  serverNowMs: number;
+  staleThresholdMs?: number;
+  futureSkewMs?: number;
 }
 
 export type SampleCollectionOutcome =
@@ -92,21 +106,43 @@ export type SampleCollectionOutcome =
   | 'completed'
   | 'ignored_invalid'
   | 'ignored_duplicate'
+  | 'ignored_stale_or_wrong_session'
   | 'already_full';
 
-export function createCalibrationCollector(initialTimestamp = 0): CalibrationCollectorState {
+export function createCalibrationCollector(
+  initialTimestamp = 0,
+  sessionId: string | null = null,
+  startedAtServerMs = 0
+): CalibrationCollectorState {
   return {
     initialTimestamp:
       Number.isFinite(initialTimestamp) && initialTimestamp > 0 ? initialTimestamp : 0,
+    sessionId: sessionId && sessionId.trim().length > 0 ? sessionId.trim() : null,
+    startedAtServerMs:
+      Number.isFinite(startedAtServerMs) && startedAtServerMs > 0 ? startedAtServerMs : 0,
+    lastSampleSeq: null,
+    seenSeqKeys: [],
     timestamps: [],
     samples: [],
+  };
+}
+
+export function clearCalibrationSamples(
+  collector: CalibrationCollectorState
+): CalibrationCollectorState {
+  return {
+    ...collector,
+    samples: [],
+    timestamps: [],
+    seenSeqKeys: [],
   };
 }
 
 export function tryCollectCalibrationSample(
   collector: CalibrationCollectorState,
   liveStatus: LiveStatusData | null,
-  targetCount = BASELINE_SAMPLE_TARGET
+  targetCount = BASELINE_SAMPLE_TARGET,
+  sessionContext?: CalibrationSessionContext
 ): {
   next: CalibrationCollectorState;
   outcome: SampleCollectionOutcome;
@@ -120,27 +156,136 @@ export function tryCollectCalibrationSample(
     };
   }
 
+  if (!liveStatus) {
+    return { next: collector, outcome: 'ignored_invalid', averageOhms: null };
+  }
+
+  // Strict current-session validation when sessionContext is provided
+  if (sessionContext) {
+    const staleThresholdMs = sessionContext.staleThresholdMs ?? 60000;
+    const futureSkewMs = sessionContext.futureSkewMs ?? 15000;
+
+    if (!liveStatus.session_id || liveStatus.session_id !== sessionContext.activeSessionId) {
+      return {
+        next: collector,
+        outcome: 'ignored_stale_or_wrong_session',
+        averageOhms: null,
+      };
+    }
+
+    if (
+      liveStatus.sample_seq === null ||
+      !Number.isInteger(liveStatus.sample_seq) ||
+      liveStatus.sample_seq < 0
+    ) {
+      return { next: collector, outcome: 'ignored_invalid', averageOhms: null };
+    }
+
+    const seqKey = `${liveStatus.session_id}:${liveStatus.sample_seq}`;
+    if (collector.seenSeqKeys.includes(seqKey)) {
+      return { next: collector, outcome: 'ignored_duplicate', averageOhms: null };
+    }
+
+    if (collector.lastSampleSeq !== null && liveStatus.sample_seq <= collector.lastSampleSeq) {
+      return { next: collector, outcome: 'ignored_duplicate', averageOhms: null };
+    }
+
+    if (
+      liveStatus.sampled_at === null ||
+      !Number.isFinite(liveStatus.sampled_at) ||
+      liveStatus.sampled_at <= 0
+    ) {
+      return {
+        next: collector,
+        outcome: 'ignored_stale_or_wrong_session',
+        averageOhms: null,
+      };
+    }
+
+    if (
+      collector.startedAtServerMs > 0 &&
+      liveStatus.sampled_at <= collector.startedAtServerMs
+    ) {
+      return {
+        next: collector,
+        outcome: 'ignored_stale_or_wrong_session',
+        averageOhms: null,
+      };
+    }
+
+    if (
+      liveStatus.sampled_at - sessionContext.serverNowMs > futureSkewMs ||
+      sessionContext.serverNowMs - liveStatus.sampled_at > staleThresholdMs
+    ) {
+      return {
+        next: collector,
+        outcome: 'ignored_stale_or_wrong_session',
+        averageOhms: null,
+      };
+    }
+
+    // Freshness check on /live_status timestamp too if present
+    if (liveStatus.timestamp > 0) {
+      const tsMs = normalizeUnixTimestampMs(liveStatus.timestamp);
+      if (
+        tsMs - sessionContext.serverNowMs > futureSkewMs ||
+        sessionContext.serverNowMs - tsMs > staleThresholdMs
+      ) {
+        return {
+          next: collector,
+          outcome: 'ignored_stale_or_wrong_session',
+          averageOhms: null,
+        };
+      }
+    }
+  }
+
   if (
-    !liveStatus ||
     !liveStatus.probe_connected ||
     !isValidResistanceReading(liveStatus.resistance_ohms) ||
     !Number.isFinite(liveStatus.timestamp) ||
     liveStatus.timestamp <= 0
   ) {
-    return { next: collector, outcome: 'ignored_invalid', averageOhms: null };
+    // Advance lastSampleSeq on a newly arrived invalid probe reading so we don't spin on it,
+    // and clear any partial samples collected earlier in this calibration run.
+    const nextSeq =
+      sessionContext && liveStatus.sample_seq !== null ? liveStatus.sample_seq : collector.lastSampleSeq;
+    const seqKey =
+      sessionContext && liveStatus.session_id && liveStatus.sample_seq !== null
+        ? `${liveStatus.session_id}:${liveStatus.sample_seq}`
+        : null;
+    return {
+      next: {
+        ...clearCalibrationSamples(collector),
+        lastSampleSeq: nextSeq,
+        seenSeqKeys: seqKey ? [...collector.seenSeqKeys, seqKey] : collector.seenSeqKeys,
+      },
+      outcome: 'ignored_invalid',
+      averageOhms: null,
+    };
   }
 
   if (
-    (collector.initialTimestamp > 0 && liveStatus.timestamp === collector.initialTimestamp) ||
-    collector.timestamps.includes(liveStatus.timestamp)
+    !sessionContext &&
+    ((collector.initialTimestamp > 0 && liveStatus.timestamp === collector.initialTimestamp) ||
+      collector.timestamps.includes(liveStatus.timestamp))
   ) {
     return { next: collector, outcome: 'ignored_duplicate', averageOhms: null };
   }
 
   const nextTimestamps = [...collector.timestamps, liveStatus.timestamp];
   const nextSamples = [...collector.samples, liveStatus.resistance_ohms];
+  const seqKey =
+    liveStatus.session_id && liveStatus.sample_seq !== null
+      ? `${liveStatus.session_id}:${liveStatus.sample_seq}`
+      : null;
+
   const next: CalibrationCollectorState = {
     initialTimestamp: collector.initialTimestamp,
+    sessionId: collector.sessionId,
+    startedAtServerMs: collector.startedAtServerMs,
+    lastSampleSeq: liveStatus.sample_seq ?? collector.lastSampleSeq,
+    seenSeqKeys: seqKey ? [...collector.seenSeqKeys, seqKey] : collector.seenSeqKeys,
     timestamps: nextTimestamps,
     samples: nextSamples,
   };
@@ -170,6 +315,22 @@ export function parseLiveStatus(raw: unknown): LiveStatusData | null {
     obj.device_online === undefined ? true : Boolean(obj.device_online);
   const motion = Boolean(obj.motion);
 
+  const sessionId =
+    typeof obj.session_id === 'string' && obj.session_id.trim().length > 0
+      ? obj.session_id.trim()
+      : null;
+  const rawSampleSeq =
+    obj.sample_seq === null || obj.sample_seq === undefined || obj.sample_seq === ''
+      ? NaN
+      : Number(obj.sample_seq);
+  const sampleSeq =
+    Number.isInteger(rawSampleSeq) && rawSampleSeq >= 0 ? rawSampleSeq : null;
+  const rawSampledAt =
+    obj.sampled_at === null || obj.sampled_at === undefined || obj.sampled_at === ''
+      ? NaN
+      : Number(obj.sampled_at);
+  const sampledAt = Number.isFinite(rawSampledAt) && rawSampledAt > 0 ? rawSampledAt : null;
+
   const parsedBaseline = parseBaselineOhms(obj.baseline_ohms);
   // Never report 0 or invalid resistance as a valid reading when probe is disconnected
   const parsedResistance =
@@ -192,6 +353,9 @@ export function parseLiveStatus(raw: unknown): LiveStatusData | null {
     motion,
     device_online: deviceOnline,
     timestamp: Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0,
+    session_id: sessionId,
+    sample_seq: sampleSeq,
+    sampled_at: sampledAt,
   };
 }
 

@@ -11,11 +11,13 @@ import {
 
 interface LatestCaptureCardProps {
   latestLog: EnclosureLog | null;
+  isHistoricalStale?: boolean;
   onExpandImage: (log: EnclosureLog) => void;
 }
 
 export const LatestCaptureCard = memo(function LatestCaptureCard({
   latestLog,
+  isHistoricalStale = false,
   onExpandImage,
 }: LatestCaptureCardProps) {
   const [imageFailed, setImageFailed] = useState(false);
@@ -54,41 +56,51 @@ export const LatestCaptureCard = memo(function LatestCaptureCard({
           </p>
         </div>
 
-        {latestLog && trigger ? (
-          <span
-            data-testid="latest-motion-badge"
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border whitespace-nowrap shrink-0 ${
-              trigger === 'manual'
-                ? 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800/70'
-                : trigger === 'motion'
-                  ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70'
-                  : 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70'
-            }`}
-          >
-            {trigger === 'manual' ? (
-              <Camera className="w-3.5 h-3.5" aria-hidden="true" />
-            ) : trigger === 'motion' ? (
-              <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" />
-            ) : (
-              <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-            )}
-            <span>
-              {trigger === 'manual'
-                ? 'Manual Capture'
-                : trigger === 'motion'
-                  ? 'Motion Detected'
-                  : 'Scheduled Check'}
+        <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
+          {latestLog && isHistoricalStale && (
+            <span
+              data-testid="latest-capture-stale-badge"
+              className="inline-flex items-center px-2 py-1 rounded-md text-[11px] font-medium border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 whitespace-nowrap"
+            >
+              Historical / Stale
             </span>
-          </span>
-        ) : (
-          <span
-            data-testid="latest-motion-badge"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0"
-          >
-            <Clock className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Standby</span>
-          </span>
-        )}
+          )}
+          {latestLog && trigger ? (
+            <span
+              data-testid="latest-motion-badge"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border whitespace-nowrap shrink-0 ${
+                trigger === 'manual'
+                  ? 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800/70'
+                  : trigger === 'motion'
+                    ? 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70'
+                    : 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70'
+              }`}
+            >
+              {trigger === 'manual' ? (
+                <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : trigger === 'motion' ? (
+                <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+              <span>
+                {trigger === 'manual'
+                  ? 'Manual Capture'
+                  : trigger === 'motion'
+                    ? 'Motion Detected'
+                    : 'Scheduled Check'}
+              </span>
+            </span>
+          ) : (
+            <span
+              data-testid="latest-motion-badge"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0"
+            >
+              <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Standby</span>
+            </span>
+          )}
+        </div>
       </div>
 
       <div className="p-5 flex-1 flex flex-col gap-4">

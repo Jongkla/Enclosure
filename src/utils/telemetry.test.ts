@@ -190,6 +190,9 @@ test('parseLiveStatus parses /live_status fields and enforces null resistance wh
     motion: true,
     device_online: true,
     timestamp: 1733184000,
+    session_id: 'sess-1',
+    sample_seq: 12,
+    sampled_at: 1733184000500,
   });
   assert.deepEqual(connected, {
     resistance_ohms: 1.052,
@@ -199,6 +202,9 @@ test('parseLiveStatus parses /live_status fields and enforces null resistance wh
     motion: true,
     device_online: true,
     timestamp: 1733184000,
+    session_id: 'sess-1',
+    sample_seq: 12,
+    sampled_at: 1733184000500,
   });
 
   const disconnected = parseLiveStatus({
@@ -238,6 +244,9 @@ test('isEsp32DeviceOnline detects offline or stale heartbeat devices accurately'
         motion: false,
         device_online: true,
         timestamp: nowSec - 10,
+        session_id: null,
+        sample_seq: null,
+        sampled_at: null,
       },
       nowSec
     ),
@@ -253,6 +262,9 @@ test('isEsp32DeviceOnline detects offline or stale heartbeat devices accurately'
         motion: false,
         device_online: true,
         timestamp: nowSec - 60,
+        session_id: null,
+        sample_seq: null,
+        sampled_at: null,
       },
       nowSec
     ),
@@ -268,6 +280,9 @@ test('isEsp32DeviceOnline detects offline or stale heartbeat devices accurately'
         motion: false,
         device_online: false,
         timestamp: nowSec - 2,
+        session_id: null,
+        sample_seq: null,
+        sampled_at: null,
       },
       nowSec
     ),
@@ -302,6 +317,9 @@ test('computeAverageResistance and isValidCalibrationReading validate and averag
       motion: false,
       device_online: true,
       timestamp: 1733184000,
+      session_id: null,
+      sample_seq: null,
+      sampled_at: null,
     }),
     true
   );
@@ -314,6 +332,9 @@ test('computeAverageResistance and isValidCalibrationReading validate and averag
       motion: false,
       device_online: true,
       timestamp: 1733184000,
+      session_id: null,
+      sample_seq: null,
+      sampled_at: null,
     }),
     false
   );
@@ -326,6 +347,9 @@ test('computeAverageResistance and isValidCalibrationReading validate and averag
       motion: false,
       device_online: true,
       timestamp: 1733184000,
+      session_id: null,
+      sample_seq: null,
+      sampled_at: null,
     }),
     false
   );
@@ -348,6 +372,9 @@ test('tryCollectCalibrationSample collects 5 valid unique-timestamp readings and
     motion: false,
     device_online: true,
     timestamp: initialTs,
+    session_id: null,
+    sample_seq: null,
+    sampled_at: null,
   });
   assert.equal(step.outcome, 'ignored_duplicate');
   assert.equal(step.next.samples.length, 0);
@@ -361,6 +388,9 @@ test('tryCollectCalibrationSample collects 5 valid unique-timestamp readings and
     motion: false,
     device_online: true,
     timestamp: initialTs + 3,
+    session_id: null,
+    sample_seq: null,
+    sampled_at: null,
   });
   assert.equal(step.outcome, 'ignored_invalid');
   assert.equal(step.next.samples.length, 0);
@@ -374,6 +404,9 @@ test('tryCollectCalibrationSample collects 5 valid unique-timestamp readings and
     motion: false,
     device_online: true,
     timestamp: initialTs + 6,
+    session_id: null,
+    sample_seq: null,
+    sampled_at: null,
   });
   assert.equal(step.outcome, 'ignored_invalid');
 
@@ -386,6 +419,9 @@ test('tryCollectCalibrationSample collects 5 valid unique-timestamp readings and
     motion: false,
     device_online: true,
     timestamp: initialTs + 3,
+    session_id: null,
+    sample_seq: null,
+    sampled_at: null,
   });
   assert.equal(step.outcome, 'collected');
   assert.equal(step.next.samples.length, 1);
@@ -399,6 +435,9 @@ test('tryCollectCalibrationSample collects 5 valid unique-timestamp readings and
     motion: true,
     device_online: true,
     timestamp: initialTs + 3,
+    session_id: null,
+    sample_seq: null,
+    sampled_at: null,
   });
   assert.equal(step.outcome, 'ignored_duplicate');
   assert.equal(step.next.samples.length, 1);
@@ -419,6 +458,9 @@ test('tryCollectCalibrationSample collects 5 valid unique-timestamp readings and
       motion: false,
       device_online: true,
       timestamp: nextReadings[i].ts,
+      session_id: null,
+      sample_seq: null,
+      sampled_at: null,
     });
     if (i < nextReadings.length - 1) {
       assert.equal(step.outcome, 'collected');
@@ -496,6 +538,9 @@ test('buildCommandLogPayload builds probe_sweep and manual fallback entries from
       motion: false,
       device_online: true,
       timestamp: 1796252100,
+      session_id: 'sess-1',
+      sample_seq: 1,
+      sampled_at: 1796252100000,
     },
     3.6,
     1796252095
@@ -517,6 +562,9 @@ test('buildCommandLogPayload builds probe_sweep and manual fallback entries from
       motion: false,
       device_online: true,
       timestamp: 1796252105,
+      session_id: 'sess-1',
+      sample_seq: 2,
+      sampled_at: 1796252105000,
     },
     3.6,
     1796252105
@@ -525,5 +573,163 @@ test('buildCommandLogPayload builds probe_sweep and manual fallback entries from
   assert.equal(disconnectedPayload.resistance_ohms, 0);
   assert.equal(disconnectedPayload.corrosion_drift_pct, 0);
 });
+
+test('tryCollectCalibrationSample enforces current-session sample_seq, freshness, and clears partial samples on invalid probe reading', () => {
+  const startServerMs = 1796260000000;
+  const activeSession = 'boot-abc';
+  let collector = createCalibrationCollector(0, activeSession, startServerMs);
+
+  // Reject sample from old session
+  let step = tryCollectCalibrationSample(
+    collector,
+    {
+      resistance_ohms: 3.4,
+      baseline_ohms: null,
+      corrosion_drift_pct: 0,
+      probe_connected: true,
+      motion: false,
+      device_online: true,
+      timestamp: 1796260003,
+      session_id: 'boot-old',
+      sample_seq: 1,
+      sampled_at: startServerMs + 3000,
+    },
+    5,
+    { activeSessionId: activeSession, serverNowMs: startServerMs + 4000 }
+  );
+  assert.equal(step.outcome, 'ignored_stale_or_wrong_session');
+  assert.equal(step.next.samples.length, 0);
+
+  // Reject sample captured before calibration started (sampled_at <= startedAtServerMs)
+  step = tryCollectCalibrationSample(
+    step.next,
+    {
+      resistance_ohms: 3.4,
+      baseline_ohms: null,
+      corrosion_drift_pct: 0,
+      probe_connected: true,
+      motion: false,
+      device_online: true,
+      timestamp: 1796260000,
+      session_id: activeSession,
+      sample_seq: 5,
+      sampled_at: startServerMs,
+    },
+    5,
+    { activeSessionId: activeSession, serverNowMs: startServerMs + 4000 }
+  );
+  assert.equal(step.outcome, 'ignored_stale_or_wrong_session');
+
+  // Collect sample seq 6 and 7
+  step = tryCollectCalibrationSample(
+    step.next,
+    {
+      resistance_ohms: 3.4,
+      baseline_ohms: null,
+      corrosion_drift_pct: 0,
+      probe_connected: true,
+      motion: false,
+      device_online: true,
+      timestamp: 1796260003,
+      session_id: activeSession,
+      sample_seq: 6,
+      sampled_at: startServerMs + 3000,
+    },
+    5,
+    { activeSessionId: activeSession, serverNowMs: startServerMs + 4000 }
+  );
+  assert.equal(step.outcome, 'collected');
+  assert.equal(step.next.samples.length, 1);
+
+  // Duplicate sample_seq rejected
+  step = tryCollectCalibrationSample(
+    step.next,
+    {
+      resistance_ohms: 3.41,
+      baseline_ohms: null,
+      corrosion_drift_pct: 0,
+      probe_connected: true,
+      motion: false,
+      device_online: true,
+      timestamp: 1796260003,
+      session_id: activeSession,
+      sample_seq: 6,
+      sampled_at: startServerMs + 3000,
+    },
+    5,
+    { activeSessionId: activeSession, serverNowMs: startServerMs + 4000 }
+  );
+  assert.equal(step.outcome, 'ignored_duplicate');
+  assert.equal(step.next.samples.length, 1);
+
+  // Collect 2nd valid sample
+  step = tryCollectCalibrationSample(
+    step.next,
+    {
+      resistance_ohms: 3.42,
+      baseline_ohms: null,
+      corrosion_drift_pct: 0,
+      probe_connected: true,
+      motion: false,
+      device_online: true,
+      timestamp: 1796260006,
+      session_id: activeSession,
+      sample_seq: 7,
+      sampled_at: startServerMs + 6000,
+    },
+    5,
+    { activeSessionId: activeSession, serverNowMs: startServerMs + 7000 }
+  );
+  assert.equal(step.next.samples.length, 2);
+
+  // Probe disconnects mid-calibration (seq 8) -> MUST clear partial samples!
+  step = tryCollectCalibrationSample(
+    step.next,
+    {
+      resistance_ohms: null,
+      baseline_ohms: null,
+      corrosion_drift_pct: null,
+      probe_connected: false,
+      motion: false,
+      device_online: true,
+      timestamp: 1796260009,
+      session_id: activeSession,
+      sample_seq: 8,
+      sampled_at: startServerMs + 9000,
+    },
+    5,
+    { activeSessionId: activeSession, serverNowMs: startServerMs + 10000 }
+  );
+  assert.equal(step.outcome, 'ignored_invalid');
+  assert.equal(step.next.samples.length, 0);
+  assert.equal(step.next.lastSampleSeq, 8);
+
+  // Fresh seq 9..13 complete calibration cleanly
+  const vals = [3.5, 3.52, 3.48, 3.51, 3.49];
+  for (let i = 0; i < vals.length; i++) {
+    const tMs = startServerMs + (i + 4) * 3000;
+    step = tryCollectCalibrationSample(
+      step.next,
+      {
+        resistance_ohms: vals[i],
+        baseline_ohms: null,
+        corrosion_drift_pct: 0,
+        probe_connected: true,
+        motion: false,
+        device_online: true,
+        timestamp: Math.floor(tMs / 1000),
+        session_id: activeSession,
+        sample_seq: 9 + i,
+        sampled_at: tMs,
+      },
+      5,
+      { activeSessionId: activeSession, serverNowMs: tMs + 500 }
+    );
+  }
+  assert.equal(step.outcome, 'completed');
+  assert.equal(step.next.samples.length, 5);
+  assert.equal(step.averageOhms, 3.5);
+});
+
 
 

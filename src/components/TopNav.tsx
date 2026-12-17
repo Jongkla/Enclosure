@@ -1,8 +1,11 @@
 import { Sun, Moon } from 'lucide-react';
 import { type ConnectionStatus, formatTimestamp } from '../utils/telemetry';
+import { type OverallDiagnosticStatus, formatEpochMs } from '../utils/diagnostics';
 
 interface TopNavProps {
   connectionStatus: ConnectionStatus;
+  diagnosticStatus?: OverallDiagnosticStatus;
+  lastHeartbeatMs?: number | null;
   lastHeartbeatSec?: number | null;
   isDark: boolean;
   onToggleTheme: () => void;
@@ -10,35 +13,79 @@ interface TopNavProps {
 
 export function TopNav({
   connectionStatus,
+  diagnosticStatus,
+  lastHeartbeatMs,
   lastHeartbeatSec,
   isDark,
   onToggleTheme,
 }: TopNavProps) {
-  const isOnline = connectionStatus === 'online';
-  const isOffline = connectionStatus === 'offline';
+  const effectiveStatus: OverallDiagnosticStatus =
+    diagnosticStatus ??
+    (connectionStatus === 'online'
+      ? 'ready'
+      : connectionStatus === 'offline'
+        ? 'offline'
+        : 'waiting');
 
-  const statusClasses = isOnline
-    ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70'
-    : isOffline
-      ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/70'
-      : 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/70';
+  const statusClasses = (() => {
+    switch (effectiveStatus) {
+      case 'ready':
+        return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70';
+      case 'degraded':
+        return 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70';
+      case 'checking':
+      case 'waiting_verification':
+        return 'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800/70';
+      case 'offline':
+      case 'firebase_disconnected':
+        return 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/70';
+      default:
+        return 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/70';
+    }
+  })();
 
-  const dotClass = isOnline
-    ? 'bg-emerald-500'
-    : isOffline
-      ? 'bg-rose-500'
-      : 'bg-amber-500';
+  const dotClass = (() => {
+    switch (effectiveStatus) {
+      case 'ready':
+        return 'bg-emerald-500';
+      case 'degraded':
+        return 'bg-amber-500';
+      case 'checking':
+      case 'waiting_verification':
+        return 'bg-sky-500 animate-pulse';
+      case 'offline':
+      case 'firebase_disconnected':
+        return 'bg-rose-500';
+      default:
+        return 'bg-amber-500';
+    }
+  })();
 
-  const statusText = isOnline
-    ? 'ESP32 Online'
-    : isOffline
-      ? 'ESP32 Offline'
-      : 'Waiting for Data';
+  const statusText = (() => {
+    switch (effectiveStatus) {
+      case 'ready':
+        return 'System Ready';
+      case 'degraded':
+        return 'System Degraded';
+      case 'checking':
+        return 'Checking...';
+      case 'waiting_verification':
+        return 'Verifying...';
+      case 'firebase_disconnected':
+        return 'Firebase Disconnected';
+      case 'offline':
+        return 'ESP32 Offline';
+      default:
+        return 'Waiting for Device';
+    }
+  })();
 
   const heartbeatTitle =
-    lastHeartbeatSec && lastHeartbeatSec > 0
-      ? `Last ESP32 heartbeat: ${formatTimestamp(lastHeartbeatSec).full}`
-      : 'Awaiting live heartbeat from /live_status';
+    lastHeartbeatMs && lastHeartbeatMs > 0
+      ? `Last ESP32 /device_health heartbeat: ${formatEpochMs(lastHeartbeatMs)}`
+      : lastHeartbeatSec && lastHeartbeatSec > 0
+        ? `Last ESP32 telemetry: ${formatTimestamp(lastHeartbeatSec).full}`
+        : 'Awaiting fresh heartbeat from /device_health';
 
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0B0F17]/95 backdrop-blur-sm">
@@ -54,6 +101,12 @@ export function TopNav({
           aria-label="Dashboard sections"
           className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400"
         >
+          <a
+            href="#diagnostics-section"
+            className="hover:text-slate-900 dark:hover:text-slate-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+          >
+            Diagnostics
+          </a>
           <a
             href="#capture-section"
             className="hover:text-slate-900 dark:hover:text-slate-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
