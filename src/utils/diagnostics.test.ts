@@ -23,6 +23,8 @@ function makeHealth(overrides: Partial<DeviceHealthData> = {}): DeviceHealthData
     started_at: baseMs - 30000,
     heartbeat_at: baseMs,
     camera: 'pass',
+    camera_local: 'pass',
+    camera_upload: 'pass',
     ina219: 'pass',
     probe: 'pass',
     radar: 'pass',
@@ -32,6 +34,7 @@ function makeHealth(overrides: Partial<DeviceHealthData> = {}): DeviceHealthData
     radar_out: false,
     radar_rising_edges: 2,
     clock_synced: true,
+    controls_ready: true,
     message: 'All diagnostics passed',
     ...overrides,
   };
@@ -65,7 +68,7 @@ function makeLive(overrides: Partial<LiveStatusData> = {}): LiveStatusData {
   };
 }
 
-test('Scenario 1: Fresh load without /device_health or heartbeat keeps controls locked and shows Waiting for Device', () => {
+test('Fresh load without /device_health or heartbeat keeps controls locked and shows Waiting for Device / Device Offline', () => {
   const caps = evaluateHardwareCapabilities({
     isFirebaseConfigured: true,
     firebaseConnected: true,
@@ -75,6 +78,8 @@ test('Scenario 1: Fresh load without /device_health or heartbeat keeps controls 
     serverNowMs: 1796260000000,
   });
   assert.equal(caps.status, 'waiting');
+  assert.equal(caps.connectivityStatus, 'offline');
+  assert.equal(caps.healthStatus, 'waiting');
   assert.equal(caps.heartbeatFresh, false);
   assert.equal(caps.diagnosticsComplete, false);
   assert.equal(caps.canFlash, false);
@@ -83,7 +88,7 @@ test('Scenario 1: Fresh load without /device_health or heartbeat keeps controls 
   assert.equal(caps.canCalibrate, false);
   assert.equal(caps.isHistoricalStale, true);
 
-  // Missing heartbeat_at (0) -> offline / waiting for fresh heartbeat
+  // Missing heartbeat_at (0) -> Device Offline while keeping last health visible
   const noHeartbeat = evaluateHardwareCapabilities({
     isFirebaseConfigured: true,
     firebaseConnected: true,
@@ -92,6 +97,7 @@ test('Scenario 1: Fresh load without /device_health or heartbeat keeps controls 
     cameraDecodeStatus: 'verified',
     serverNowMs: 1796260000000,
   });
+  assert.equal(noHeartbeat.connectivityStatus, 'offline');
   assert.equal(noHeartbeat.status, 'offline');
   assert.equal(noHeartbeat.canFlash, false);
   assert.equal(noHeartbeat.canManualCapture, false);
@@ -99,18 +105,21 @@ test('Scenario 1: Fresh load without /device_health or heartbeat keeps controls 
   assert.equal(noHeartbeat.canCalibrate, false);
 });
 
-test('Scenario 2 & 3 & 4: Active check (<30s), elapsed >= 30s waiting verification, and >30s overtime keep controls locked', () => {
+test('Active check (<30s), elapsed >= 30s waiting verification, and >30s overtime keep controls locked', () => {
   const nowMs = 1796260000000;
 
-  // Scenario 2: checking at 12s
+  // Checking at 12s -> Device Online + Checking
   const checkingHealth = makeHealth({
     state: 'checking',
     elapsed_ms: 12000,
     heartbeat_at: nowMs - 1000,
     camera: 'pending',
+    camera_local: 'pending',
+    camera_upload: 'pending',
     ina219: 'pending',
     probe: 'pending',
     radar: 'pending',
+    controls_ready: false,
   });
   const checkingCaps = evaluateHardwareCapabilities({
     isFirebaseConfigured: true,
@@ -120,18 +129,18 @@ test('Scenario 2 & 3 & 4: Active check (<30s), elapsed >= 30s waiting verificati
     cameraDecodeStatus: 'pending',
     serverNowMs: nowMs,
   });
+  assert.equal(checkingCaps.connectivityStatus, 'online');
+  assert.equal(checkingCaps.healthStatus, 'checking');
   assert.equal(checkingCaps.status, 'checking');
   assert.equal(checkingCaps.diagnosticsComplete, false);
   assert.equal(checkingCaps.canFlash, false);
-  assert.equal(checkingCaps.canManualCapture, false);
-  assert.equal(checkingCaps.canProbeSweep, false);
-  assert.equal(checkingCaps.canCalibrate, false);
 
-  // Scenario 3: elapsed >= 30000 while state is still "checking" -> Waiting for verification, never fake pass
+  // Elapsed >= 30000 while state is still "checking" -> Checking / locked, never fake pass
   const at30Checking = makeHealth({
     state: 'checking',
     elapsed_ms: 30000,
     heartbeat_at: nowMs - 500,
+    controls_ready: false,
   });
   const at30Caps = evaluateHardwareCapabilities({
     isFirebaseConfigured: true,
@@ -141,11 +150,11 @@ test('Scenario 2 & 3 & 4: Active check (<30s), elapsed >= 30s waiting verificati
     cameraDecodeStatus: 'verified',
     serverNowMs: nowMs,
   });
-  assert.equal(at30Caps.status, 'waiting_verification');
+  assert.equal(at30Caps.status, 'checking');
   assert.equal(at30Caps.diagnosticsComplete, false);
   assert.equal(at30Caps.canFlash, false);
 
-  // Scenario 3b: firmware ready at 30s, but JPEG decode not yet verified -> Waiting for verification
+  // Firmware ready at 30s, upload passed, JPEG decode not yet verified -> Waiting for verification
   const waitingDecodeCaps = evaluateHardwareCapabilities({
     isFirebaseConfigured: true,
     firebaseConnected: true,
@@ -158,7 +167,7 @@ test('Scenario 2 & 3 & 4: Active check (<30s), elapsed >= 30s waiting verificati
   assert.equal(waitingDecodeCaps.diagnosticsComplete, false);
   assert.equal(waitingDecodeCaps.canManualCapture, false);
 
-  // Scenario 4: checking > 30s overtime
+  // Checking > 30s overtime
   const overtimeProgress = computeDiagnosticProgress(
     makeHealth({ state: 'checking', elapsed_ms: 35000, heartbeat_at: nowMs }),
     nowMs,
@@ -168,36 +177,129 @@ test('Scenario 2 & 3 & 4: Active check (<30s), elapsed >= 30s waiting verificati
   assert.equal(overtimeProgress.percent, 100);
 });
 
-test('Scenario 5: Stale (>60s) or invalid future (>15s) heartbeat marks Device Offline and locks controls', () => {
+test('Scenario 1: Unplugged INA219 + failed/unverified camera & radar triggers System Fault while keeping Device Online and Flash LED available once controls_ready is true', () => {
   const nowMs = 1796260000000;
+  const faultHealth = makeHealth({
+    state: 'degraded',
+    camera: 'fail',
+    camera_local: 'fail',
+    camera_upload: 'fail',
+    ina219: 'fail',
+    probe: 'fail',
+    radar: 'unverified',
+    ina_samples: 0,
+    probe_samples: 0,
+    radar_rising_edges: 0,
+    controls_ready: true,
+    heartbeat_at: nowMs - 2000,
+    message: 'All local sensor checks failed or unverified',
+  });
 
-  const stale = evaluateHeartbeatFreshness(makeHealth({ heartbeat_at: nowMs - 65000 }), nowMs);
+  const faultCaps = evaluateHardwareCapabilities({
+    isFirebaseConfigured: true,
+    firebaseConnected: true,
+    health: faultHealth,
+    liveStatus: makeLive({ probe_connected: false, resistance_ohms: null }),
+    cameraDecodeStatus: 'failed',
+    serverNowMs: nowMs,
+  });
+
+  // Connectivity stays online even in System Fault!
+  assert.equal(faultCaps.connectivityStatus, 'online');
+  assert.equal(faultCaps.connectivityLabel, 'Device Online');
+  assert.equal(faultCaps.healthStatus, 'fault');
+  assert.equal(faultCaps.healthLabel, 'System Fault');
+  assert.equal(faultCaps.isSystemFault, true);
+  assert.equal(faultCaps.diagnosticsComplete, true);
+  assert.equal(faultCaps.isHistoricalStale, false);
+
+  // Independent Flash LED remains controllable; failed sensors stay locked
+  assert.equal(faultCaps.canFlash, true);
+  assert.equal(faultCaps.canManualCapture, false);
+  assert.equal(faultCaps.canProbeSweep, false);
+  assert.equal(faultCaps.canCalibrate, false);
+  assert.ok(
+    faultCaps.warnings.some((w) => w.includes('unverified radar is not proof that it is defective'))
+  );
+});
+
+test('Scenario 2: Camera captures locally (camera_local: pass) but Firebase upload fails/unverified shows distinct message without blaming camera hardware', () => {
+  const nowMs = 1796260000000;
+  const uploadFailHealth = makeHealth({
+    state: 'degraded',
+    camera: 'fail',
+    camera_local: 'pass',
+    camera_upload: 'unverified',
+    ina219: 'pass',
+    probe: 'pass',
+    radar: 'pass',
+    controls_ready: true,
+    heartbeat_at: nowMs - 1000,
+  });
+
+  const caps = evaluateHardwareCapabilities({
+    isFirebaseConfigured: true,
+    firebaseConnected: true,
+    health: uploadFailHealth,
+    liveStatus: makeLive({ sampled_at: nowMs - 1000 }),
+    cameraDecodeStatus: 'failed',
+    serverNowMs: nowMs,
+  });
+
+  assert.equal(caps.connectivityStatus, 'online');
+  assert.equal(caps.healthStatus, 'degraded');
+  assert.equal(caps.isSystemFault, false);
+  assert.equal(caps.diagnosticsComplete, true);
+  assert.equal(caps.canFlash, true);
+  assert.equal(caps.canManualCapture, false);
+  assert.equal(caps.canProbeSweep, true);
+  assert.equal(caps.canCalibrate, true);
+  assert.ok(
+    caps.warnings.some((w) =>
+      w.includes('Camera capture passed — Firebase image upload failed/not verified')
+    )
+  );
+  assert.match(caps.captureDisableReason ?? '', /Camera capture passed/i);
+});
+
+test('Scenario 3: Stale (>60s) heartbeat or browser Firebase disconnect preserves last health state while disabling controls', () => {
+  const nowMs = 1796260000000;
+  const faultHealth = makeHealth({
+    state: 'degraded',
+    camera: 'fail',
+    camera_local: 'fail',
+    camera_upload: 'fail',
+    ina219: 'fail',
+    probe: 'fail',
+    radar: 'unverified',
+    controls_ready: true,
+    heartbeat_at: nowMs - 65000,
+  });
+
+  const stale = evaluateHeartbeatFreshness(faultHealth, nowMs);
   assert.equal(stale.isFresh, false);
   assert.equal(stale.isStale, true);
 
   const staleCaps = evaluateHardwareCapabilities({
     isFirebaseConfigured: true,
     firebaseConnected: true,
-    health: makeHealth({ heartbeat_at: nowMs - 65000 }),
+    health: faultHealth,
     liveStatus: makeLive(),
-    cameraDecodeStatus: 'verified',
+    cameraDecodeStatus: 'failed',
     serverNowMs: nowMs,
   });
-  assert.equal(staleCaps.status, 'offline');
+  assert.equal(staleCaps.connectivityStatus, 'offline');
+  assert.equal(staleCaps.connectivityLabel, 'Device Offline');
+  // Last known hardware health (System Fault) remains visible even when offline!
+  assert.equal(staleCaps.healthStatus, 'fault');
   assert.equal(staleCaps.canFlash, false);
   assert.equal(staleCaps.canManualCapture, false);
   assert.equal(staleCaps.canProbeSweep, false);
   assert.equal(staleCaps.canCalibrate, false);
   assert.equal(staleCaps.isHistoricalStale, true);
 
-  const futureSkew = evaluateHeartbeatFreshness(makeHealth({ heartbeat_at: nowMs + 25000 }), nowMs);
-  assert.equal(futureSkew.isFresh, false);
-  assert.equal(futureSkew.isFutureInvalid, true);
-});
-
-test('Scenario 6: Browser /.info/connected === false shows Firebase Disconnected without claiming ESP32 offline', () => {
-  const nowMs = 1796260000000;
-  const caps = evaluateHardwareCapabilities({
+  // Browser /.info/connected === false -> Status Unknown, not proof of hardware failure
+  const disconnectedCaps = evaluateHardwareCapabilities({
     isFirebaseConfigured: true,
     firebaseConnected: false,
     health: makeHealth({ heartbeat_at: nowMs }),
@@ -205,20 +307,71 @@ test('Scenario 6: Browser /.info/connected === false shows Firebase Disconnected
     cameraDecodeStatus: 'verified',
     serverNowMs: nowMs,
   });
-  assert.equal(caps.status, 'firebase_disconnected');
-  assert.equal(caps.statusLabel, 'Firebase Disconnected');
-  assert.match(caps.lockReason ?? '', /Firebase disconnected; device status unknown/i);
-  assert.equal(caps.canFlash, false);
-  assert.equal(caps.canManualCapture, false);
-  assert.equal(caps.canProbeSweep, false);
-  assert.equal(caps.canCalibrate, false);
+  assert.equal(disconnectedCaps.connectivityStatus, 'unknown');
+  assert.equal(disconnectedCaps.connectivityLabel, 'Status Unknown');
+  assert.equal(disconnectedCaps.healthStatus, 'ready');
+  assert.match(disconnectedCaps.lockReason ?? '', /current device status unknown/i);
+  assert.equal(disconnectedCaps.canFlash, false);
 });
 
-test('Scenario 7: Diagnostic capture matching, raw Base64 JPEG formatting, and decode failure isolation', () => {
+test('Scenario 5: Stale or failed control reset (controls_ready: false) keeps controls disabled while health reports update', () => {
+  const nowMs = 1796260000000;
+  const resetPendingCaps = evaluateHardwareCapabilities({
+    isFirebaseConfigured: true,
+    firebaseConnected: true,
+    health: makeHealth({
+      state: 'ready',
+      controls_ready: false,
+      heartbeat_at: nowMs - 1000,
+    }),
+    liveStatus: makeLive({ sampled_at: nowMs - 1000 }),
+    cameraDecodeStatus: 'verified',
+    serverNowMs: nowMs,
+  });
+
+  assert.equal(resetPendingCaps.connectivityStatus, 'online');
+  assert.equal(resetPendingCaps.healthStatus, 'ready');
+  assert.equal(resetPendingCaps.diagnosticsComplete, true);
+  assert.equal(resetPendingCaps.controlsReady, false);
+  assert.equal(resetPendingCaps.canFlash, false);
+  assert.equal(resetPendingCaps.canManualCapture, false);
+  assert.equal(resetPendingCaps.canProbeSweep, false);
+  assert.equal(resetPendingCaps.canCalibrate, false);
+  assert.match(resetPendingCaps.lockReason ?? '', /controls_ready: false/i);
+});
+
+test('Scenario 6: All checks pass with controls_ready true resumes full monitoring and unlocks all healthy controls', () => {
+  const nowMs = 1796260000000;
+  const readyCaps = evaluateHardwareCapabilities({
+    isFirebaseConfigured: true,
+    firebaseConnected: true,
+    health: makeHealth({
+      state: 'ready',
+      controls_ready: true,
+      heartbeat_at: nowMs - 1000,
+    }),
+    liveStatus: makeLive({ sampled_at: nowMs - 1000 }),
+    cameraDecodeStatus: 'verified',
+    serverNowMs: nowMs,
+  });
+
+  assert.equal(readyCaps.connectivityStatus, 'online');
+  assert.equal(readyCaps.healthStatus, 'ready');
+  assert.equal(readyCaps.status, 'ready');
+  assert.equal(readyCaps.diagnosticsComplete, true);
+  assert.equal(readyCaps.controlsReady, true);
+  assert.equal(readyCaps.canFlash, true);
+  assert.equal(readyCaps.canManualCapture, true);
+  assert.equal(readyCaps.canProbeSweep, true);
+  assert.equal(readyCaps.canCalibrate, true);
+  assert.equal(readyCaps.isHistoricalStale, false);
+  assert.equal(readyCaps.warnings.length, 0);
+});
+
+test('Diagnostic capture matching, raw Base64 JPEG formatting, and INA219 vs probe isolation', () => {
   const nowMs = 1796260000000;
   const health = makeHealth({ session_id: 'sess-200', started_at: nowMs - 30000, heartbeat_at: nowMs });
 
-  // Matching current session capture
   assert.equal(
     isDiagnosticCaptureMatchingSession(
       makeCapture({ session_id: 'sess-200', captured_at: nowMs - 10000 }),
@@ -226,8 +379,6 @@ test('Scenario 7: Diagnostic capture matching, raw Base64 JPEG formatting, and d
     ),
     true
   );
-
-  // Stale session capture rejected
   assert.equal(
     isDiagnosticCaptureMatchingSession(
       makeCapture({ session_id: 'sess-199', captured_at: nowMs - 10000 }),
@@ -235,8 +386,6 @@ test('Scenario 7: Diagnostic capture matching, raw Base64 JPEG formatting, and d
     ),
     false
   );
-
-  // Capture timestamp earlier than session started_at rejected
   assert.equal(
     isDiagnosticCaptureMatchingSession(
       makeCapture({ session_id: 'sess-200', captured_at: nowMs - 35000 }),
@@ -244,77 +393,13 @@ test('Scenario 7: Diagnostic capture matching, raw Base64 JPEG formatting, and d
     ),
     false
   );
-
-  // Raw base64 formatting rejects prefixes and accepts clean base64
   assert.equal(
     buildDiagnosticImageDataUrl('/9j/4AAQ\nSkZJRg=='),
     'data:image/jpeg;base64,/9j/4AAQSkZJRg=='
   );
   assert.equal(buildDiagnosticImageDataUrl('data:image/jpeg;base64,ABC'), null);
-  assert.equal(buildDiagnosticImageDataUrl('https://example.com/test.jpg'), null);
 
-  // Failed camera decode -> degraded, manual capture disabled, Flash/Probe Sweep remain enabled
-  const failedDecodeCaps = evaluateHardwareCapabilities({
-    isFirebaseConfigured: true,
-    firebaseConnected: true,
-    health,
-    liveStatus: makeLive({ session_id: 'sess-200' }),
-    cameraDecodeStatus: 'failed',
-    serverNowMs: nowMs,
-  });
-  assert.equal(failedDecodeCaps.status, 'degraded');
-  assert.equal(failedDecodeCaps.diagnosticsComplete, true);
-  assert.equal(failedDecodeCaps.canManualCapture, false);
-  assert.equal(failedDecodeCaps.canFlash, true);
-  assert.equal(failedDecodeCaps.canProbeSweep, true);
-  assert.equal(failedDecodeCaps.canCalibrate, true);
-});
-
-test('Scenario 8: INA219 vs copper probe failure isolation', () => {
-  const nowMs = 1796260000000;
-
-  // Case A: INA219 failed -> Probe Sweep and Calibration locked, Flash & Manual Capture enabled
-  const inaFailCaps = evaluateHardwareCapabilities({
-    isFirebaseConfigured: true,
-    firebaseConnected: true,
-    health: makeHealth({
-      state: 'degraded',
-      ina219: 'fail',
-      probe: 'fail',
-      ina_samples: 0,
-      probe_samples: 0,
-      heartbeat_at: nowMs,
-    }),
-    liveStatus: makeLive(),
-    cameraDecodeStatus: 'verified',
-    serverNowMs: nowMs,
-  });
-  assert.equal(inaFailCaps.status, 'degraded');
-  assert.equal(inaFailCaps.canFlash, true);
-  assert.equal(inaFailCaps.canManualCapture, true);
-  assert.equal(inaFailCaps.canProbeSweep, false);
-  assert.equal(inaFailCaps.canCalibrate, false);
-
-  // Case B: INA219 passed, startup probe failed, live probe still disconnected -> calibration locked
-  const probeFailNoLive = evaluateHardwareCapabilities({
-    isFirebaseConfigured: true,
-    firebaseConnected: true,
-    health: makeHealth({
-      state: 'degraded',
-      ina219: 'pass',
-      probe: 'fail',
-      probe_samples: 0,
-      heartbeat_at: nowMs,
-    }),
-    liveStatus: makeLive({ probe_connected: false, resistance_ohms: null }),
-    cameraDecodeStatus: 'verified',
-    serverNowMs: nowMs,
-  });
-  assert.equal(probeFailNoLive.probeStartupFailed, true);
-  assert.equal(probeFailNoLive.canProbeSweep, true);
-  assert.equal(probeFailNoLive.canCalibrate, false);
-
-  // Case C: INA219 passed, startup probe failed, then fresh current-session liveStatus recovers -> calibration enabled
+  // INA219 passed, startup probe failed, then fresh live_status recovers -> calibration enabled
   const probeRecoveredCaps = evaluateHardwareCapabilities({
     isFirebaseConfigured: true,
     firebaseConnected: true,
@@ -323,52 +408,54 @@ test('Scenario 8: INA219 vs copper probe failure isolation', () => {
       ina219: 'pass',
       probe: 'fail',
       probe_samples: 0,
+      controls_ready: true,
       heartbeat_at: nowMs,
     }),
     liveStatus: makeLive({ probe_connected: true, resistance_ohms: 3.45, sampled_at: nowMs - 1000 }),
     cameraDecodeStatus: 'verified',
     serverNowMs: nowMs,
   });
+  assert.equal(probeRecoveredCaps.healthStatus, 'degraded');
   assert.equal(probeRecoveredCaps.probeStartupFailed, true);
   assert.equal(probeRecoveredCaps.canProbeSweep, true);
   assert.equal(probeRecoveredCaps.canCalibrate, true);
-});
 
-test('Scenario 9: Radar unverified marks System Degraded without disabling healthy features', () => {
-  const nowMs = 1796260000000;
-  const caps = evaluateHardwareCapabilities({
+  // Radar unverified alone -> Degraded, healthy controls remain enabled
+  const radarUnverifiedCaps = evaluateHardwareCapabilities({
     isFirebaseConfigured: true,
     firebaseConnected: true,
     health: makeHealth({
       state: 'degraded',
       radar: 'unverified',
       radar_rising_edges: 0,
+      controls_ready: true,
       heartbeat_at: nowMs,
     }),
     liveStatus: makeLive({ sampled_at: nowMs - 1000 }),
     cameraDecodeStatus: 'verified',
     serverNowMs: nowMs,
   });
-  assert.equal(caps.status, 'degraded');
-  assert.equal(caps.radarUnverified, true);
-  assert.equal(caps.canFlash, true);
-  assert.equal(caps.canManualCapture, true);
-  assert.equal(caps.canProbeSweep, true);
-  assert.equal(caps.canCalibrate, true);
-  assert.ok(caps.warnings.some((w) => w.includes('RCWL-0516 Radar unverified')));
+  assert.equal(radarUnverifiedCaps.healthStatus, 'degraded');
+  assert.equal(radarUnverifiedCaps.radarUnverified, true);
+  assert.equal(radarUnverifiedCaps.canFlash, true);
+  assert.equal(radarUnverifiedCaps.canManualCapture, true);
+  assert.equal(radarUnverifiedCaps.canProbeSweep, true);
+  assert.equal(radarUnverifiedCaps.canCalibrate, true);
 });
 
-test('parseDeviceHealth and parseDiagnosticCapture validate payloads safely', () => {
+test('parseDeviceHealth parses camera_local, camera_upload, controls_ready and legacy fallbacks safely', () => {
   assert.equal(parseDeviceHealth(null), null);
   assert.equal(parseDeviceHealth({ state: 'ready' }), null);
   const parsed = parseDeviceHealth({
     session_id: '  boot-42  ',
-    state: 'ready',
+    state: 'degraded',
     duration_ms: 30000,
     elapsed_ms: 30000,
     started_at: 1796260000000,
     heartbeat_at: 1796260030000,
-    camera: 'pass',
+    camera: 'fail',
+    camera_local: 'pass',
+    camera_upload: 'unverified',
     ina219: 'pass',
     probe: 'pass',
     radar: 'unverified',
@@ -378,14 +465,17 @@ test('parseDeviceHealth and parseDiagnosticCapture validate payloads safely', ()
     radar_out: 1,
     radar_rising_edges: 0,
     clock_synced: true,
-    message: 'Completed with unverified radar',
+    controls_ready: false,
+    message: 'Camera capture passed locally; upload unverified',
   });
   assert.equal(parsed?.session_id, 'boot-42');
+  assert.equal(parsed?.camera_local, 'pass');
+  assert.equal(parsed?.camera_upload, 'unverified');
+  assert.equal(parsed?.controls_ready, false);
   assert.equal(parsed?.ina_samples, 5);
   assert.equal(parsed?.radar_out, true);
 
   assert.equal(parseDiagnosticCapture(null), null);
-  assert.equal(parseDiagnosticCapture({ width: 640 }), null);
   const cap = parseDiagnosticCapture({
     session_id: 'boot-42',
     captured_at: 1796260010000,

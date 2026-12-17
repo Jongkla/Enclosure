@@ -2,8 +2,10 @@ import { formatTimestamp, isValidResistanceReading, type LiveStatusData } from '
 
 export type DeviceHealthState = 'checking' | 'ready' | 'degraded';
 export type HardwareCheckState = 'pending' | 'pass' | 'fail';
+export type CameraUploadState = 'pending' | 'pass' | 'fail' | 'unverified';
 export type RadarCheckState = 'pending' | 'pass' | 'unverified';
 export type CameraDecodeStatus = 'idle' | 'pending' | 'decoding' | 'verified' | 'failed';
+export type ConnectivityIndicatorStatus = 'online' | 'offline' | 'unknown';
 
 export type OverallDiagnosticStatus =
   | 'firebase_disconnected'
@@ -12,7 +14,8 @@ export type OverallDiagnosticStatus =
   | 'checking'
   | 'waiting_verification'
   | 'ready'
-  | 'degraded';
+  | 'degraded'
+  | 'fault';
 
 export interface DeviceHealthData {
   session_id: string;
@@ -22,6 +25,8 @@ export interface DeviceHealthData {
   started_at: number;
   heartbeat_at: number;
   camera: HardwareCheckState;
+  camera_local: HardwareCheckState;
+  camera_upload: CameraUploadState;
   ina219: HardwareCheckState;
   probe: HardwareCheckState;
   radar: RadarCheckState;
@@ -31,6 +36,7 @@ export interface DeviceHealthData {
   radar_out: boolean;
   radar_rising_edges: number;
   clock_synced: boolean;
+  controls_ready: boolean;
   message: string;
 }
 
@@ -73,9 +79,15 @@ export interface DiagnosticProgressInfo {
 export interface HardwareCapabilities {
   status: OverallDiagnosticStatus;
   statusLabel: string;
+  connectivityStatus: ConnectivityIndicatorStatus;
+  connectivityLabel: string;
+  healthStatus: OverallDiagnosticStatus;
+  healthLabel: string;
   firebaseConnected: boolean;
   heartbeatFresh: boolean;
   diagnosticsComplete: boolean;
+  controlsReady: boolean;
+  isSystemFault: boolean;
   canFlash: boolean;
   canManualCapture: boolean;
   canProbeSweep: boolean;
@@ -111,6 +123,13 @@ function parseHardwareCheckState(value: unknown): HardwareCheckState {
   return 'pending';
 }
 
+function parseCameraUploadState(value: unknown, fallbackCamera: HardwareCheckState): CameraUploadState {
+  if (value === 'pass' || value === 'fail' || value === 'unverified' || value === 'pending') {
+    return value;
+  }
+  return fallbackCamera === 'pass' ? 'pass' : 'pending';
+}
+
 function parseRadarCheckState(value: unknown): RadarCheckState {
   if (value === 'pass' || value === 'unverified' || value === 'pending') {
     return value;
@@ -137,6 +156,11 @@ export function parseDeviceHealth(raw: unknown): DeviceHealthData | null {
   const durationMs = parseNonNegativeNumber(obj.duration_ms, DEFAULT_DIAGNOSTIC_DURATION_MS);
   const resolvedDurationMs = durationMs > 0 ? durationMs : DEFAULT_DIAGNOSTIC_DURATION_MS;
 
+  const camera = parseHardwareCheckState(obj.camera);
+  const cameraLocal =
+    obj.camera_local !== undefined ? parseHardwareCheckState(obj.camera_local) : camera;
+  const cameraUpload = parseCameraUploadState(obj.camera_upload, camera);
+
   return {
     session_id: sessionId,
     state,
@@ -144,7 +168,9 @@ export function parseDeviceHealth(raw: unknown): DeviceHealthData | null {
     elapsed_ms: parseNonNegativeNumber(obj.elapsed_ms, 0),
     started_at: parseNonNegativeNumber(obj.started_at, 0),
     heartbeat_at: parseNonNegativeNumber(obj.heartbeat_at, 0),
-    camera: parseHardwareCheckState(obj.camera),
+    camera,
+    camera_local: cameraLocal,
+    camera_upload: cameraUpload,
     ina219: parseHardwareCheckState(obj.ina219),
     probe: parseHardwareCheckState(obj.probe),
     radar: parseRadarCheckState(obj.radar),
@@ -154,6 +180,7 @@ export function parseDeviceHealth(raw: unknown): DeviceHealthData | null {
     radar_out: Boolean(obj.radar_out),
     radar_rising_edges: Math.floor(parseNonNegativeNumber(obj.radar_rising_edges, 0)),
     clock_synced: Boolean(obj.clock_synced),
+    controls_ready: Boolean(obj.controls_ready),
     message: typeof obj.message === 'string' ? obj.message.trim() : '',
   };
 }
@@ -191,7 +218,7 @@ export function buildDiagnosticImageDataUrl(rawImage: string | null | undefined)
     cleaned.startsWith('data:') ||
     cleaned.startsWith('http://') ||
     cleaned.startsWith('https://') ||
-    cleaned.startsWith('/') && !cleaned.startsWith('/9j/')
+    (cleaned.startsWith('/') && !cleaned.startsWith('/9j/'))
   ) {
     return null;
   }
@@ -327,6 +354,160 @@ export function computeDiagnosticProgress(
   };
 }
 
+interface HealthEvaluationSummary {
+  healthStatus: OverallDiagnosticStatus;
+  healthLabel: string;
+  diagnosticsComplete: boolean;
+  cameraVerified: boolean;
+  isSystemFault: boolean;
+  warnings: string[];
+}
+
+function evaluateHealthSummary(
+  health: DeviceHealthData | null,
+  cameraDecodeStatus: CameraDecodeStatus
+): HealthEvaluationSummary {
+  if (!health) {
+    return {
+      healthStatus: 'waiting',
+      healthLabel: 'Status Unavailable',
+      diagnosticsComplete: false,
+      cameraVerified: false,
+      isSystemFault: false,
+      warnings: [],
+    };
+  }
+
+  const firmwareDurationReached = health.elapsed_ms >= health.duration_ms;
+  const firmwareChecking = health.state === 'checking' || !firmwareDurationReached;
+
+  const cameraUploadFailedOrUnverified =
+    health.camera_upload === 'fail' || health.camera_upload === 'unverified';
+  const cameraUploadExpected = health.camera === 'pass' || health.camera_upload === 'pass';
+
+  const cameraVerified =
+    health.camera === 'pass' &&
+    health.camera_local === 'pass' &&
+    health.camera_upload === 'pass' &&
+    cameraDecodeStatus === 'verified';
+
+  const cameraStillVerifying =
+    !cameraUploadFailedOrUnverified &&
+    health.camera !== 'fail' &&
+    cameraUploadExpected &&
+    (cameraDecodeStatus === 'idle' ||
+      cameraDecodeStatus === 'pending' ||
+      cameraDecodeStatus === 'decoding');
+
+  if (firmwareChecking) {
+    return {
+      healthStatus: 'checking',
+      healthLabel: 'Checking',
+      diagnosticsComplete: false,
+      cameraVerified,
+      isSystemFault: false,
+      warnings: [],
+    };
+  }
+
+  if (cameraStillVerifying) {
+    return {
+      healthStatus: 'waiting_verification',
+      healthLabel: 'Waiting for Verification',
+      diagnosticsComplete: false,
+      cameraVerified: false,
+      isSystemFault: false,
+      warnings: [],
+    };
+  }
+
+  const warnings: string[] = [];
+
+  if (health.camera_local === 'pass' && cameraUploadFailedOrUnverified) {
+    warnings.push(
+      'Camera capture passed — Firebase image upload failed/not verified; manual capture disabled.'
+    );
+  } else if (health.camera_local === 'fail') {
+    warnings.push('ESP32-CAM local capture check failed — manual capture disabled.');
+  } else if (
+    health.camera === 'fail' ||
+    (cameraUploadExpected && cameraDecodeStatus === 'failed')
+  ) {
+    warnings.push(
+      'Diagnostic JPEG capture did not match or failed browser decode — manual capture disabled.'
+    );
+  }
+
+  if (health.ina219 !== 'pass') {
+    warnings.push(
+      `INA219 I2C sensor check failed (${health.ina_samples}/5 register checks) — Probe Sweep and calibration disabled.`
+    );
+  }
+
+  if (health.probe !== 'pass') {
+    warnings.push(
+      `Startup copper probe check failed (${health.probe_samples}/5 valid readings) — check probe wiring before calibration.`
+    );
+  }
+
+  if (health.radar === 'unverified') {
+    warnings.push(
+      'RCWL-0516 Radar unverified — no test motion rising edge occurred during diagnostics. An unverified radar is not proof that it is defective.'
+    );
+  }
+
+  const allPassed =
+    health.state === 'ready' &&
+    cameraVerified &&
+    health.ina219 === 'pass' &&
+    health.probe === 'pass' &&
+    health.radar === 'pass';
+
+  const noLocalCheckVerified =
+    health.camera_local !== 'pass' &&
+    health.ina219 !== 'pass' &&
+    health.probe !== 'pass' &&
+    health.radar !== 'pass';
+
+  if (allPassed) {
+    return {
+      healthStatus: 'ready',
+      healthLabel: 'System Ready',
+      diagnosticsComplete: true,
+      cameraVerified: true,
+      isSystemFault: false,
+      warnings,
+    };
+  }
+
+  if (noLocalCheckVerified) {
+    warnings.unshift(
+      'System Fault: no local hardware check verified during diagnostics. An unverified radar is not proof that it is defective.'
+    );
+    return {
+      healthStatus: 'fault',
+      healthLabel: 'System Fault',
+      diagnosticsComplete: true,
+      cameraVerified: false,
+      isSystemFault: true,
+      warnings,
+    };
+  }
+
+  if (health.state === 'degraded' && warnings.length === 0) {
+    warnings.push(health.message || 'ESP32 reported degraded diagnostic state.');
+  }
+
+  return {
+    healthStatus: 'degraded',
+    healthLabel: 'System Degraded',
+    diagnosticsComplete: true,
+    cameraVerified,
+    isSystemFault: false,
+    warnings,
+  };
+}
+
 export interface EvaluateCapabilitiesInput {
   isFirebaseConfigured: boolean;
   firebaseConnected: boolean;
@@ -350,9 +531,15 @@ export function evaluateHardwareCapabilities({
     return {
       status: 'waiting',
       statusLabel: 'Demo Mode (No Firebase)',
+      connectivityStatus: 'offline',
+      connectivityLabel: 'Demo Mode',
+      healthStatus: 'waiting',
+      healthLabel: 'Demo Mode',
       firebaseConnected: false,
       heartbeatFresh: false,
       diagnosticsComplete: false,
+      controlsReady: false,
+      isSystemFault: false,
       canFlash: true,
       canManualCapture: true,
       canProbeSweep: true,
@@ -369,167 +556,64 @@ export function evaluateHardwareCapabilities({
     };
   }
 
-  if (!firebaseConnected) {
-    return {
-      status: 'firebase_disconnected',
-      statusLabel: 'Firebase Disconnected',
-      firebaseConnected: false,
-      heartbeatFresh: false,
-      diagnosticsComplete: false,
-      canFlash: false,
-      canManualCapture: false,
-      canProbeSweep: false,
-      canCalibrate: false,
-      probeStartupFailed: false,
-      radarUnverified: false,
-      cameraVerified: false,
-      isHistoricalStale: true,
-      warnings: ['Firebase disconnected; device status unknown'],
-      lockReason: 'Firebase disconnected; device status unknown',
-      captureDisableReason: 'Firebase disconnected; device status unknown',
-      probeSweepDisableReason: 'Firebase disconnected; device status unknown',
-      calibrationDisableReason: 'Firebase disconnected; device status unknown',
-    };
-  }
-
-  if (!health) {
-    return {
-      status: 'waiting',
-      statusLabel: 'Waiting for Device',
-      firebaseConnected: true,
-      heartbeatFresh: false,
-      diagnosticsComplete: false,
-      canFlash: false,
-      canManualCapture: false,
-      canProbeSweep: false,
-      canCalibrate: false,
-      probeStartupFailed: false,
-      radarUnverified: false,
-      cameraVerified: false,
-      isHistoricalStale: true,
-      warnings: ['Device offline / waiting for fresh heartbeat'],
-      lockReason: 'Device offline / waiting for fresh heartbeat',
-      captureDisableReason: 'Device offline / waiting for fresh heartbeat',
-      probeSweepDisableReason: 'Device offline / waiting for fresh heartbeat',
-      calibrationDisableReason: 'Device offline / waiting for fresh heartbeat',
-    };
-  }
-
   const freshness = evaluateHeartbeatFreshness(health, serverNowMs, staleThresholdMs);
-  if (!freshness.isFresh) {
-    const reason = freshness.reason ?? 'Device offline / waiting for fresh heartbeat';
-    return {
-      status: 'offline',
-      statusLabel: 'Device Offline',
-      firebaseConnected: true,
-      heartbeatFresh: false,
-      diagnosticsComplete: false,
-      canFlash: false,
-      canManualCapture: false,
-      canProbeSweep: false,
-      canCalibrate: false,
-      probeStartupFailed: false,
-      radarUnverified: false,
-      cameraVerified: false,
-      isHistoricalStale: true,
-      warnings: [reason],
-      lockReason: reason,
-      captureDisableReason: reason,
-      probeSweepDisableReason: reason,
-      calibrationDisableReason: reason,
-    };
+  const heartbeatFresh = Boolean(health && freshness.isFresh);
+  const healthSummary = evaluateHealthSummary(health, cameraDecodeStatus);
+
+  const connectivityStatus: ConnectivityIndicatorStatus = !firebaseConnected
+    ? 'unknown'
+    : heartbeatFresh
+      ? 'online'
+      : 'offline';
+
+  const connectivityLabel =
+    connectivityStatus === 'online'
+      ? 'Device Online'
+      : connectivityStatus === 'unknown'
+        ? 'Status Unknown'
+        : 'Device Offline';
+
+  const controlsReady = Boolean(health?.controls_ready);
+  const commandsUnlocked =
+    firebaseConnected && heartbeatFresh && healthSummary.diagnosticsComplete && controlsReady;
+
+  let lockReason: string | null = null;
+  if (!firebaseConnected) {
+    lockReason = 'Browser Firebase disconnected — current device status unknown';
+  } else if (!health || !heartbeatFresh) {
+    lockReason = freshness.reason ?? 'Device offline / waiting for fresh heartbeat';
+  } else if (!healthSummary.diagnosticsComplete) {
+    lockReason =
+      healthSummary.healthStatus === 'waiting_verification'
+        ? 'Waiting for verification — awaiting firmware completion and diagnostic JPEG decode'
+        : 'System diagnostics in progress — hardware controls locked';
+  } else if (!controlsReady) {
+    lockReason =
+      'Waiting for ESP32 to clear obsolete commands (controls_ready: false) — health reports continue updating';
   }
 
-  const firmwareDurationReached = health.elapsed_ms >= health.duration_ms;
-  const firmwareFinished =
-    (health.state === 'ready' || health.state === 'degraded') && firmwareDurationReached;
+  const status: OverallDiagnosticStatus = !firebaseConnected
+    ? 'firebase_disconnected'
+    : !health
+      ? 'waiting'
+      : !heartbeatFresh
+        ? 'offline'
+        : healthSummary.healthStatus;
 
-  const cameraVerified = health.camera === 'pass' && cameraDecodeStatus === 'verified';
-  const cameraStillVerifying =
-    health.camera === 'pass' &&
-    (cameraDecodeStatus === 'idle' ||
-      cameraDecodeStatus === 'pending' ||
-      cameraDecodeStatus === 'decoding');
-  const cameraFailed =
-    health.camera === 'fail' ||
-    (health.camera === 'pass' && cameraDecodeStatus === 'failed');
+  const statusLabel = !firebaseConnected
+    ? 'Status Unknown'
+    : !health
+      ? 'Waiting for Device'
+      : !heartbeatFresh
+        ? 'Device Offline'
+        : healthSummary.healthLabel;
 
-  if (!firmwareFinished || cameraStillVerifying) {
-    const progress = computeDiagnosticProgress(health, serverNowMs, true);
-    const isWaitingVerification =
-      progress.percent >= 100 || (firmwareFinished && cameraStillVerifying);
-    const status: OverallDiagnosticStatus = isWaitingVerification
-      ? 'waiting_verification'
-      : 'checking';
-    const lockReason = isWaitingVerification
-      ? 'Waiting for verification — awaiting firmware completion and diagnostic JPEG decode'
-      : 'System diagnostics in progress — hardware controls locked';
-    return {
-      status,
-      statusLabel: isWaitingVerification ? 'Waiting for Verification' : 'System Checking',
-      firebaseConnected: true,
-      heartbeatFresh: true,
-      diagnosticsComplete: false,
-      canFlash: false,
-      canManualCapture: false,
-      canProbeSweep: false,
-      canCalibrate: false,
-      probeStartupFailed: false,
-      radarUnverified: false,
-      cameraVerified,
-      isHistoricalStale: true,
-      warnings: [],
-      lockReason,
-      captureDisableReason: lockReason,
-      probeSweepDisableReason: lockReason,
-      calibrationDisableReason: lockReason,
-    };
-  }
-
-  // Diagnostics finished with fresh heartbeat and camera verification resolved
-  const warnings: string[] = [];
-  if (health.camera === 'fail') {
-    warnings.push('ESP32-CAM diagnostic check failed — manual capture disabled.');
-  } else if (cameraFailed) {
-    warnings.push(
-      'Diagnostic JPEG capture did not match or failed browser decode — manual capture disabled.'
-    );
-  }
-  if (health.ina219 !== 'pass') {
-    warnings.push(
-      `INA219 I2C sensor check failed (${health.ina_samples}/5 register checks) — Probe Sweep and calibration disabled.`
-    );
-  }
-  if (health.probe !== 'pass') {
-    warnings.push(
-      `Startup copper probe check failed (${health.probe_samples}/5 valid readings) — check probe wiring before calibration.`
-    );
-  }
-  if (health.radar === 'unverified') {
-    warnings.push(
-      'RCWL-0516 Radar unverified — no test motion rising edge occurred during the 30s check.'
-    );
-  }
-  if (health.state === 'degraded' && warnings.length === 0) {
-    warnings.push(health.message || 'ESP32 reported degraded diagnostic state.');
-  }
-
-  const allPassed =
-    health.state === 'ready' &&
-    cameraVerified &&
-    health.ina219 === 'pass' &&
-    health.probe === 'pass' &&
-    health.radar === 'pass';
-
-  const status: OverallDiagnosticStatus = allPassed ? 'ready' : 'degraded';
-  const statusLabel = allPassed ? 'System Ready' : 'System Degraded';
-
-  const canFlash = true;
-  const canManualCapture = cameraVerified;
-  const canProbeSweep = health.ina219 === 'pass';
+  const canFlash = commandsUnlocked;
+  const canManualCapture = commandsUnlocked && healthSummary.cameraVerified;
+  const canProbeSweep = commandsUnlocked && health?.ina219 === 'pass';
 
   const liveMatchesSession = Boolean(
-    liveStatus && liveStatus.session_id && liveStatus.session_id === health.session_id
+    health && liveStatus && liveStatus.session_id && liveStatus.session_id === health.session_id
   );
   const liveProbeFreshAndConnected = Boolean(
     liveMatchesSession &&
@@ -539,23 +623,37 @@ export function evaluateHardwareCapabilities({
       (liveStatus.sampled_at === null ||
         serverNowMs - liveStatus.sampled_at <= staleThresholdMs)
   );
-  const canCalibrate = health.ina219 === 'pass' && liveProbeFreshAndConnected;
+  const canCalibrate =
+    commandsUnlocked && health?.ina219 === 'pass' && liveProbeFreshAndConnected;
 
   let captureDisableReason: string | null = null;
-  if (!canManualCapture) {
-    captureDisableReason =
-      health.camera === 'fail'
-        ? 'Manual Capture disabled: ESP32-CAM check failed'
-        : 'Manual Capture disabled: diagnostic JPEG verification failed';
+  if (!commandsUnlocked) {
+    captureDisableReason = lockReason;
+  } else if (!canManualCapture && health) {
+    if (
+      health.camera_local === 'pass' &&
+      (health.camera_upload === 'fail' || health.camera_upload === 'unverified')
+    ) {
+      captureDisableReason =
+        'Manual Capture disabled: Camera capture passed — Firebase image upload failed/not verified';
+    } else if (health.camera_local === 'fail' || health.camera === 'fail') {
+      captureDisableReason = 'Manual Capture disabled: ESP32-CAM check failed';
+    } else {
+      captureDisableReason = 'Manual Capture disabled: diagnostic JPEG verification failed';
+    }
   }
 
   let probeSweepDisableReason: string | null = null;
-  if (!canProbeSweep) {
+  if (!commandsUnlocked) {
+    probeSweepDisableReason = lockReason;
+  } else if (!canProbeSweep) {
     probeSweepDisableReason = 'Probe Sweep disabled: INA219 I2C check failed';
   }
 
   let calibrationDisableReason: string | null = null;
-  if (health.ina219 !== 'pass') {
+  if (!commandsUnlocked) {
+    calibrationDisableReason = lockReason;
+  } else if (health?.ina219 !== 'pass') {
     calibrationDisableReason = 'Calibration disabled: INA219 I2C check failed';
   } else if (!liveMatchesSession) {
     calibrationDisableReason =
@@ -573,19 +671,25 @@ export function evaluateHardwareCapabilities({
   return {
     status,
     statusLabel,
-    firebaseConnected: true,
-    heartbeatFresh: true,
-    diagnosticsComplete: true,
+    connectivityStatus,
+    connectivityLabel,
+    healthStatus: healthSummary.healthStatus,
+    healthLabel: healthSummary.healthLabel,
+    firebaseConnected,
+    heartbeatFresh,
+    diagnosticsComplete: healthSummary.diagnosticsComplete,
+    controlsReady,
+    isSystemFault: healthSummary.isSystemFault,
     canFlash,
     canManualCapture,
     canProbeSweep,
     canCalibrate,
-    probeStartupFailed: health.probe !== 'pass',
-    radarUnverified: health.radar === 'unverified',
-    cameraVerified,
-    isHistoricalStale: false,
-    warnings,
-    lockReason: null,
+    probeStartupFailed: Boolean(health && healthSummary.diagnosticsComplete && health.probe !== 'pass'),
+    radarUnverified: Boolean(health && healthSummary.diagnosticsComplete && health.radar === 'unverified'),
+    cameraVerified: healthSummary.cameraVerified,
+    isHistoricalStale: !firebaseConnected || !heartbeatFresh || !healthSummary.diagnosticsComplete,
+    warnings: healthSummary.warnings,
+    lockReason,
     captureDisableReason,
     probeSweepDisableReason,
     calibrationDisableReason,

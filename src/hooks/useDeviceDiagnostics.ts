@@ -175,12 +175,26 @@ export function useDeviceDiagnostics({
       return;
     }
 
-    if (health.camera === 'fail') {
+    if (health.camera_upload === 'fail' || health.camera_upload === 'unverified') {
       clearImageWaitTimer();
       decodeGenerationRef.current += 1;
       lastEvaluatedCaptureKeyRef.current = null;
       setDecodedImage(null);
-      setCameraDecodeError('ESP32-CAM reported camera initialization or capture failure.');
+      setCameraDecodeError(
+        health.camera_local === 'pass'
+          ? 'Camera capture passed — Firebase image upload failed/not verified.'
+          : 'ESP32-CAM check failed and no diagnostic image was uploaded.'
+      );
+      setCameraDecodeStatus('failed');
+      return;
+    }
+
+    if (health.camera === 'fail' && health.camera_local === 'fail') {
+      clearImageWaitTimer();
+      decodeGenerationRef.current += 1;
+      lastEvaluatedCaptureKeyRef.current = null;
+      setDecodedImage(null);
+      setCameraDecodeError('ESP32-CAM reported local camera capture or initialization failure.');
       setCameraDecodeStatus('failed');
       return;
     }
@@ -281,7 +295,7 @@ export function useDeviceDiagnostics({
     decodeGenerationRef.current += 1;
     setDecodedImage(null);
 
-    if (health.camera === 'pass') {
+    if (health.camera === 'pass' || health.camera_upload === 'pass') {
       setCameraDecodeStatus((curr) => (curr === 'failed' ? 'failed' : 'pending'));
       setCameraDecodeError((curr) => (curr && curr.includes('Timed out') ? curr : null));
 

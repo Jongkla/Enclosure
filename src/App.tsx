@@ -520,19 +520,14 @@ export default function App() {
     if (!isFirebaseConfigured) {
       return 'waiting';
     }
-    if (
-      capabilities.status === 'ready' ||
-      capabilities.status === 'degraded' ||
-      capabilities.status === 'checking' ||
-      capabilities.status === 'waiting_verification'
-    ) {
+    if (capabilities.connectivityStatus === 'online') {
       return 'online';
     }
-    if (capabilities.status === 'offline' || capabilities.status === 'firebase_disconnected') {
-      return 'offline';
+    if (!diagnosticHealth && capabilities.firebaseConnected) {
+      return 'waiting';
     }
-    return 'waiting';
-  }, [capabilities.status]);
+    return 'offline';
+  }, [capabilities.connectivityStatus, capabilities.firebaseConnected, diagnosticHealth]);
 
   const handleLiveStatusUpdate = useCallback((parsedLive: LiveStatusData | null) => {
     liveStatusRef.current = parsedLive;
@@ -600,12 +595,17 @@ export default function App() {
         return;
       }
 
-      if (!capabilities.firebaseConnected || !capabilities.heartbeatFresh || !capabilities.diagnosticsComplete) {
+      if (
+        !capabilities.firebaseConnected ||
+        !capabilities.heartbeatFresh ||
+        !capabilities.diagnosticsComplete ||
+        !capabilities.controlsReady
+      ) {
         setCommandFeedback({
           type: 'error',
           message:
             capabilities.lockReason ??
-            'Hardware controls are locked until system diagnostics complete.',
+            'Hardware controls are locked until diagnostics complete and controls_ready is true.',
         });
         return;
       }
@@ -784,6 +784,7 @@ export default function App() {
       !capabilities.firebaseConnected ||
       !capabilities.heartbeatFresh ||
       !capabilities.diagnosticsComplete ||
+      !capabilities.controlsReady ||
       !diagnosticHealth ||
       diagnosticHealth.ina219 !== 'pass'
     ) {
@@ -795,7 +796,7 @@ export default function App() {
       setCalibrationNotice({
         type: 'error',
         message:
-          'Calibration cleared: Firebase connection, device heartbeat, or INA219 health was interrupted.',
+          'Calibration cleared: Firebase connection, device heartbeat, controls_ready, or INA219 health was interrupted.',
       });
       return;
     }
@@ -924,6 +925,7 @@ export default function App() {
     capabilities.firebaseConnected,
     capabilities.heartbeatFresh,
     capabilities.diagnosticsComplete,
+    capabilities.controlsReady,
     diagnosticHealth,
     diagnostics.serverNowMs,
   ]);
@@ -991,7 +993,10 @@ export default function App() {
     >
       <TopNav
         connectionStatus={connectionStatus}
-        diagnosticStatus={isFirebaseConfigured ? capabilities.status : undefined}
+        connectivityStatus={isFirebaseConfigured ? capabilities.connectivityStatus : undefined}
+        connectivityLabel={isFirebaseConfigured ? capabilities.connectivityLabel : undefined}
+        diagnosticStatus={isFirebaseConfigured ? capabilities.healthStatus : undefined}
+        healthLabel={isFirebaseConfigured ? capabilities.healthLabel : undefined}
         lastHeartbeatMs={isFirebaseConfigured ? (diagnosticHealth?.heartbeat_at ?? null) : null}
         lastHeartbeatSec={liveStatus?.timestamp ?? null}
         isDark={isDark}
