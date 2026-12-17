@@ -8,6 +8,7 @@ import {
   AlertTriangle,
   ShieldAlert,
   Loader2,
+  Wifi,
   WifiOff,
   Clock,
   CheckCircle2,
@@ -54,23 +55,55 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
     return null;
   }
 
-  const status = capabilities.status;
+  const { connectivityStatus, connectivityLabel, healthStatus, healthLabel } = capabilities;
 
-  const badgeConfig = (() => {
-    switch (status) {
+  const connectivityBadge = (() => {
+    if (connectivityStatus === 'online') {
+      return {
+        classes:
+          'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70',
+        icon: <Wifi className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+        label: connectivityLabel,
+      };
+    }
+    if (connectivityStatus === 'unknown') {
+      return {
+        classes:
+          'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/70',
+        icon: <WifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+        label: connectivityLabel,
+      };
+    }
+    return {
+      classes:
+        'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/70',
+      icon: <ShieldAlert className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+      label: connectivityLabel,
+    };
+  })();
+
+  const healthBadge = (() => {
+    switch (healthStatus) {
       case 'ready':
         return {
           classes:
             'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70',
           icon: <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
-          label: 'System Ready',
+          label: healthLabel,
         };
       case 'degraded':
         return {
           classes:
             'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70',
           icon: <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
-          label: 'System Degraded',
+          label: healthLabel,
+        };
+      case 'fault':
+        return {
+          classes:
+            'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/70',
+          icon: <ShieldAlert className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+          label: healthLabel,
         };
       case 'checking':
       case 'waiting_verification':
@@ -78,45 +111,46 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
           classes:
             'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800/70',
           icon: <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" aria-hidden="true" />,
-          label: status === 'waiting_verification' ? 'Waiting for verification' : 'System Checking',
-        };
-      case 'firebase_disconnected':
-        return {
-          classes:
-            'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/70',
-          icon: <WifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
-          label: 'Firebase Disconnected',
-        };
-      case 'offline':
-        return {
-          classes:
-            'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800/70',
-          icon: <ShieldAlert className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
-          label: 'Device Offline',
+          label: healthLabel,
         };
       default:
         return {
           classes:
             'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
           icon: <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
-          label: 'Waiting for Device',
+          label: healthLabel,
         };
     }
   })();
 
   const isCheckingPhase =
-    freshness.isFresh && (status === 'checking' || status === 'waiting_verification');
+    freshness.isFresh && (healthStatus === 'checking' || healthStatus === 'waiting_verification');
 
   const elapsedSec = Math.floor(progress.elapsedMs / 1000);
   const durationSec = Math.round(progress.durationMs / 1000);
   const remainingSec = Math.ceil(progress.remainingMs / 1000);
 
+  const cameraUploadFailedOrUnverified = Boolean(
+    health && (health.camera_upload === 'fail' || health.camera_upload === 'unverified')
+  );
+
   const cameraBadge = (() => {
     if (!health) return { text: 'Pending', tone: 'pending' as const };
-    if (health.camera === 'fail' || cameraDecodeStatus === 'failed') {
+    if (health.camera_local === 'pass' && cameraUploadFailedOrUnverified) {
+      return {
+        text: health.camera_upload === 'fail' ? 'Upload Failed' : 'Upload Unverified',
+        tone: 'warn' as const,
+      };
+    }
+    if (health.camera_local === 'fail' || health.camera === 'fail' || cameraDecodeStatus === 'failed') {
       return { text: 'Failed', tone: 'fail' as const };
     }
-    if (health.camera === 'pass' && cameraDecodeStatus === 'verified') {
+    if (
+      health.camera === 'pass' &&
+      health.camera_local === 'pass' &&
+      health.camera_upload === 'pass' &&
+      cameraDecodeStatus === 'verified'
+    ) {
       return { text: 'Passed', tone: 'pass' as const };
     }
     if (cameraDecodeStatus === 'decoding') {
@@ -184,7 +218,7 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
       data-testid="system-diagnostics-card"
       className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-hidden"
     >
-      {/* Header */}
+      {/* Header with Two Independent Indicators */}
       <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2.5">
@@ -215,21 +249,34 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
                 }`
               : 'Awaiting /device_health heartbeat'}
             {health ? ` · NTP Clock: ${health.clock_synced ? 'Synced' : 'Unsynced'}` : ''}
+            {health ? ` · Controls Ready: ${health.controls_ready ? 'Yes' : 'No'}` : ''}
           </p>
         </div>
 
-        <span
-          role="status"
-          aria-live="polite"
-          data-testid="diagnostics-status-badge"
-          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium border whitespace-nowrap shrink-0 ${badgeConfig.classes}`}
-        >
-          {badgeConfig.icon}
-          <span>{badgeConfig.label}</span>
-        </span>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <span
+            role="status"
+            aria-live="polite"
+            data-testid="diagnostics-connectivity-badge"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium border whitespace-nowrap shrink-0 ${connectivityBadge.classes}`}
+          >
+            {connectivityBadge.icon}
+            <span>{connectivityBadge.label}</span>
+          </span>
+
+          <span
+            role="status"
+            aria-live="polite"
+            data-testid="diagnostics-status-badge"
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium border whitespace-nowrap shrink-0 ${healthBadge.classes}`}
+          >
+            {healthBadge.icon}
+            <span>{healthBadge.label}</span>
+          </span>
+        </div>
       </div>
 
-      {/* Connectivity / Permission / Degraded Notices */}
+      {/* Connectivity / Permission / Controls-Reset / Degraded Notices */}
       {(healthError || captureError) && (
         <div
           role="alert"
@@ -251,7 +298,10 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
           className="px-5 py-2.5 border-b border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 text-xs font-medium text-rose-800 dark:text-rose-300 flex items-center gap-2"
         >
           <WifiOff className="w-4 h-4 shrink-0" aria-hidden="true" />
-          <span>Firebase disconnected; device status unknown. Hardware controls disabled.</span>
+          <span>
+            Browser Firebase disconnected — current device status is unknown (not proof of a hardware
+            failure). Hardware controls disabled.
+          </span>
         </div>
       ) : !freshness.isFresh ? (
         <div
@@ -261,8 +311,20 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
         >
           <ShieldAlert className="w-4 h-4 shrink-0" aria-hidden="true" />
           <span>
-            {freshness.reason ?? 'Device offline / waiting for fresh heartbeat'} — hardware
-            commands disabled until a fresh /device_health heartbeat arrives.
+            {freshness.reason ?? 'Device offline / waiting for fresh heartbeat'} — showing last known
+            diagnostic results while hardware commands remain disabled.
+          </span>
+        </div>
+      ) : capabilities.diagnosticsComplete && !capabilities.controlsReady ? (
+        <div
+          role="status"
+          data-testid="diagnostics-controls-reset-banner"
+          className="px-5 py-2.5 border-b border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-xs font-medium text-amber-800 dark:text-amber-300 flex items-center gap-2"
+        >
+          <Clock className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>
+            Diagnostics finished, waiting for ESP32 to clear obsolete commands (controls_ready:
+            false). Controls remain disabled while health reports continue updating.
           </span>
         </div>
       ) : null}
@@ -271,9 +333,17 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
         <div
           role="status"
           data-testid="diagnostics-warnings-banner"
-          className="px-5 py-2.5 border-b border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-800 dark:text-amber-300 flex items-start gap-2"
+          className={`px-5 py-2.5 border-b text-xs flex items-start gap-2 ${
+            capabilities.isSystemFault
+              ? 'border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-300'
+              : 'border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
+          }`}
         >
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          {capabilities.isSystemFault ? (
+            <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          ) : (
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          )}
           <div className="space-y-0.5">
             {capabilities.warnings.map((warning) => (
               <p key={warning}>{warning}</p>
@@ -291,13 +361,16 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
           >
             {!health
               ? 'No diagnostic session active — waiting for ESP32 boot or reconnect'
-              : status === 'waiting_verification'
-                ? `Waiting for verification (${progress.percent}% · ${elapsedSec}s elapsed)`
-                : progress.overtime
-                  ? `Still in progress (${elapsedSec}s / ${durationSec}s target) — waiting for firmware completion`
-                  : isCheckingPhase
-                    ? `Checking hardware (${progress.percent}% · ${remainingSec}s remaining)`
-                    : `Completed in ${elapsedSec}s (${durationSec}s window) — power-cycle or reconnect ESP32 to rerun`}
+              : !freshness.isFresh &&
+                  (healthStatus === 'checking' || healthStatus === 'waiting_verification')
+                ? `Last session interrupted while checking (${progress.percent}% · ${elapsedSec}s elapsed) — awaiting fresh heartbeat`
+                : healthStatus === 'waiting_verification'
+                  ? `Waiting for verification (${progress.percent}% · ${elapsedSec}s elapsed)`
+                  : progress.overtime
+                    ? `Still in progress (${elapsedSec}s / ${durationSec}s target) — waiting for firmware completion`
+                    : isCheckingPhase
+                      ? `Checking hardware (${progress.percent}% · ${remainingSec}s remaining)`
+                      : `Completed in ${elapsedSec}s (${durationSec}s window) — automatic diagnostics run on Wi-Fi reconnect or recovery`}
           </span>
           <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
             {health ? `${elapsedSec}s / ${durationSec}s` : '0s / 30s'}
@@ -308,11 +381,11 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
           <div
             data-testid="diagnostics-progress-bar"
             className={`h-full transition-all duration-300 ${
-              status === 'ready'
+              healthStatus === 'ready'
                 ? 'bg-emerald-500'
-                : status === 'degraded'
+                : healthStatus === 'degraded'
                   ? 'bg-amber-500'
-                  : status === 'offline' || status === 'firebase_disconnected'
+                  : healthStatus === 'fault'
                     ? 'bg-rose-500'
                     : 'bg-sky-500'
             }`}
@@ -365,21 +438,30 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
                     {formatBytes(decodedImage.jpegBytes)} JPEG decoded
                   </p>
                 </>
+              ) : health?.camera_local === 'pass' && cameraUploadFailedOrUnverified ? (
+                <p className="text-amber-700 dark:text-amber-300 leading-snug font-medium">
+                  Camera capture passed — Firebase image upload failed/not verified
+                </p>
               ) : cameraDecodeError ? (
                 <p className="text-rose-600 dark:text-rose-400 leading-snug">
                   {cameraDecodeError}
                 </p>
               ) : (
                 <p className="text-slate-500 dark:text-slate-400 leading-snug">
-                  {health?.camera === 'pass'
+                  {health?.camera === 'pass' || health?.camera_upload === 'pass'
                     ? 'Camera verification pending — awaiting matching session JPEG'
                     : 'Awaiting fresh current-session JPEG capture'}
+                </p>
+              )}
+              {health && (
+                <p className="text-[11px] font-mono text-slate-400 dark:text-slate-500">
+                  Local: {health.camera_local} · Upload: {health.camera_upload}
                 </p>
               )}
             </div>
           </div>
           <p className="text-[11px] text-slate-400 dark:text-slate-500">
-            Flash LED control is independent and not verified by this test.
+            Flash LED control is independent once controls_ready is true.
           </p>
         </div>
 
@@ -480,7 +562,7 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
 
           <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
             {health?.radar === 'unverified'
-              ? 'Unverified / no test motion detected during startup window.'
+              ? 'Unverified / no test motion detected (not proof that the radar is defective).'
               : health?.radar === 'pass'
                 ? 'Test rising edge detected (verifies response, not full range).'
                 : 'Move in front of the RCWL-0516 sensor and wait for OUT to return LOW before trying again.'}

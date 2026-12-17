@@ -105,7 +105,9 @@ export function RemoteControlPanel({
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border ${
               capabilities.status === 'checking' || capabilities.status === 'waiting_verification'
                 ? 'border-sky-200 dark:border-sky-800/70 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300'
-                : 'border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
+                : capabilities.diagnosticsComplete && !capabilities.controlsReady
+                  ? 'border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
+                  : 'border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
             }`}
           >
             <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
@@ -211,7 +213,7 @@ export function RemoteControlPanel({
 
           <div className="flex items-center justify-between pt-1">
             <span className="text-xs text-slate-400 dark:text-slate-500">
-              {canFlash ? 'Toggle output' : 'Locked until ready'}
+              {canFlash ? 'Toggle output' : 'Locked until controls_ready'}
             </span>
             <button
               type="button"
