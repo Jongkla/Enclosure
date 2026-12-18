@@ -185,6 +185,249 @@ export function SerialMonitorTab({
     URL.revokeObjectURL(url);
   };
 
+  const [changedFields, setChangedFields] = useState<Record<string, boolean>>({});
+  const prevValuesRef = useRef<Record<string, string>>({});
+
+  type StatusTone = 'good' | 'warn' | 'bad' | 'live' | 'neutral';
+
+  const toneTextClass = (tone: StatusTone): string => {
+    switch (tone) {
+      case 'good':
+        return 'text-emerald-600 dark:text-emerald-400';
+      case 'warn':
+        return 'text-amber-600 dark:text-amber-400';
+      case 'bad':
+        return 'text-rose-600 dark:text-rose-400';
+      case 'live':
+        return 'text-sky-600 dark:text-sky-400';
+      default:
+        return 'text-slate-600 dark:text-slate-300';
+    }
+  };
+
+  const wifiTone: StatusTone =
+    !capabilities.firebaseConnected || health?.wifi_connected === false
+      ? 'bad'
+      : health?.wifi_connected
+        ? freshness.isFresh
+          ? 'good'
+          : 'warn'
+        : 'neutral';
+
+  const linkHeartbeatTone: StatusTone =
+    capabilities.websiteLink.isVerified && capabilities.connectivityStatus === 'online'
+      ? 'good'
+      : capabilities.connectivityStatus === 'offline' || !capabilities.firebaseConnected
+        ? 'bad'
+        : 'warn';
+
+  const rssiTone: StatusTone =
+    !health || health.wifi_rssi_dbm === null
+      ? 'neutral'
+      : health.wifi_rssi_dbm >= -65
+        ? freshness.isFresh
+          ? 'good'
+          : 'warn'
+        : health.wifi_rssi_dbm >= -80
+          ? 'warn'
+          : 'bad';
+
+  const rttTone: StatusTone =
+    capabilities.websiteLink.rttMs === null
+      ? 'neutral'
+      : capabilities.websiteLink.rttMs <= 1500
+        ? 'good'
+        : capabilities.websiteLink.rttMs <= 5000
+          ? 'warn'
+          : 'bad';
+
+  const cameraTone: StatusTone =
+    !health
+      ? 'neutral'
+      : health.camera_local === 'fail' || health.camera_upload === 'fail' || health.last_capture_status === 'fail'
+        ? 'bad'
+        : health.camera_local === 'pass' && health.camera_upload === 'pass' && health.camera_received
+          ? freshness.isFresh
+            ? 'good'
+            : 'warn'
+          : 'warn';
+
+  const corrosionTone: StatusTone =
+    !health
+      ? 'neutral'
+      : health.corrosion_sensor === 'fail' || health.corrosion_live === 'fail'
+        ? 'bad'
+        : health.corrosion_sensor === 'pass' && health.corrosion_live === 'pass'
+          ? freshness.isFresh
+            ? 'good'
+            : 'warn'
+          : 'warn';
+
+  const resistanceTone: StatusTone =
+    probeResistanceDisplay.startsWith('Unavailable')
+      ? 'bad'
+      : liveFresh && freshness.isFresh
+        ? 'live'
+        : 'warn';
+
+  const radarTone: StatusTone = !health
+    ? 'neutral'
+    : health.radar_out
+      ? 'warn'
+      : freshness.isFresh
+        ? 'good'
+        : 'live';
+
+  const flashTone: StatusTone = !health || health.flash_on === null
+    ? 'neutral'
+    : health.flash_on
+      ? 'warn'
+      : 'good';
+
+  const heapTone: StatusTone =
+    !health || health.free_heap_bytes === null
+      ? 'neutral'
+      : health.free_heap_bytes < 45000
+        ? 'bad'
+        : freshness.isFresh
+          ? 'live'
+          : 'warn';
+
+  const uptimeTone: StatusTone =
+    estimatedUptimeMs === null ? 'neutral' : freshness.isFresh ? 'live' : 'warn';
+
+  const heartbeatTone: StatusTone = !health || health.heartbeat_at <= 0
+    ? 'neutral'
+    : freshness.isFresh
+      ? 'good'
+      : freshness.isDelayed
+        ? 'warn'
+        : 'bad';
+
+  const overallTone: StatusTone =
+    capabilities.healthStatus === 'ready'
+      ? 'good'
+      : capabilities.healthStatus === 'fault'
+        ? 'bad'
+        : 'warn';
+
+  const statusItems: { label: string; value: string; tone: StatusTone }[] = useMemo(
+    () => [
+      { label: 'Wi-Fi', value: wifiDisplay, tone: wifiTone },
+      {
+        label: 'Website Communication & Heartbeat',
+        value: `${capabilities.websiteLink.label} · ${capabilities.connectivityLabel}`,
+        tone: linkHeartbeatTone,
+      },
+      { label: 'Wi-Fi RSSI', value: rssiDisplay, tone: rssiTone },
+      {
+        label: 'Communication Latency',
+        value:
+          capabilities.websiteLink.rttMs !== null
+            ? `${capabilities.websiteLink.rttMs} ms`
+            : '—',
+        tone: rttTone,
+      },
+      { label: 'Camera', value: cameraSummary, tone: cameraTone },
+      { label: 'Copper Corrosion Sensor', value: corrosionSummary, tone: corrosionTone },
+      { label: 'Probe Resistance', value: probeResistanceDisplay, tone: resistanceTone },
+      { label: 'Radar (RCWL-0516)', value: radarDisplay, tone: radarTone },
+      { label: 'Flash LED (Reported)', value: flashDisplay, tone: flashTone },
+      { label: 'Free Heap Memory', value: heapDisplay, tone: heapTone },
+      {
+        label: 'Uptime',
+        value:
+          estimatedUptimeMs !== null
+            ? `${formatUptimeDuration(estimatedUptimeMs)}${
+                health?.boot_id ? ` (Boot ${health.boot_id})` : ''
+              }${!freshness.isFresh ? ' · Frozen (Stale)' : ''}`
+            : 'Unavailable',
+        tone: uptimeTone,
+      },
+      { label: 'Last Heartbeat', value: heartbeatAgeText, tone: heartbeatTone },
+      {
+        label: 'Overall System',
+        value: `${capabilities.healthLabel} · controls_ready: ${
+          health ? String(health.controls_ready) : 'false'
+        } · ${
+          handshake.confirmedSessionId === health?.session_id
+            ? 'Browser handshake verified'
+            : 'Browser handshake unverified'
+        }`,
+        tone: overallTone,
+      },
+    ],
+    [
+      wifiDisplay,
+      wifiTone,
+      capabilities.websiteLink.label,
+      capabilities.websiteLink.rttMs,
+      capabilities.connectivityLabel,
+      capabilities.healthLabel,
+      linkHeartbeatTone,
+      rssiDisplay,
+      rssiTone,
+      rttTone,
+      cameraSummary,
+      cameraTone,
+      corrosionSummary,
+      corrosionTone,
+      probeResistanceDisplay,
+      resistanceTone,
+      radarDisplay,
+      radarTone,
+      flashDisplay,
+      flashTone,
+      heapDisplay,
+      heapTone,
+      estimatedUptimeMs,
+      health?.boot_id,
+      health?.controls_ready,
+      health?.session_id,
+      freshness.isFresh,
+      uptimeTone,
+      heartbeatAgeText,
+      heartbeatTone,
+      handshake.confirmedSessionId,
+      overallTone,
+    ]
+  );
+
+  useEffect(() => {
+    const prev = prevValuesRef.current;
+    const newlyChanged: string[] = [];
+    for (const item of statusItems) {
+      if (prev[item.label] !== undefined && prev[item.label] !== item.value) {
+        newlyChanged.push(item.label);
+      }
+      prev[item.label] = item.value;
+    }
+
+    if (newlyChanged.length === 0) {
+      return;
+    }
+
+    setChangedFields((curr) => {
+      const next = { ...curr };
+      for (const label of newlyChanged) {
+        next[label] = true;
+      }
+      return next;
+    });
+
+    const timer = window.setTimeout(() => {
+      setChangedFields((curr) => {
+        const next = { ...curr };
+        for (const label of newlyChanged) {
+          delete next[label];
+        }
+        return next;
+      });
+    }, 1000);
+
+    return () => window.clearTimeout(timer);
+  }, [statusItems]);
+
   return (
     <div className="space-y-6" data-testid="serial-monitor-view">
       {/* Section A: Live System Status */}
@@ -202,7 +445,7 @@ export function SerialMonitorTab({
               Section A · Live System Status
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Fixed telemetry counters and device health synchronized from /device_health and /live_status
+              Color-coded live telemetry synchronized from /device_health and /live_status (flashes on change)
             </p>
           </div>
 
@@ -230,61 +473,37 @@ export function SerialMonitorTab({
         </div>
 
         <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 divide-y sm:divide-y-0 sm:gap-px bg-slate-200 dark:bg-slate-800">
-          {[
-            { label: 'Wi-Fi', value: wifiDisplay },
-            {
-              label: 'Website Communication & Heartbeat',
-              value: `${capabilities.websiteLink.label} · ${capabilities.connectivityLabel}`,
-            },
-            { label: 'Wi-Fi RSSI', value: rssiDisplay },
-            {
-              label: 'Communication Latency',
-              value:
-                capabilities.websiteLink.rttMs !== null
-                  ? `${capabilities.websiteLink.rttMs} ms`
-                  : '—',
-            },
-            { label: 'Camera', value: cameraSummary },
-            { label: 'Copper Corrosion Sensor', value: corrosionSummary },
-            { label: 'Probe Resistance', value: probeResistanceDisplay },
-            { label: 'Radar (RCWL-0516)', value: radarDisplay },
-            { label: 'Flash LED (Reported)', value: flashDisplay },
-            { label: 'Free Heap Memory', value: heapDisplay },
-            {
-              label: 'Uptime',
-              value:
-                estimatedUptimeMs !== null
-                  ? `${formatUptimeDuration(estimatedUptimeMs)}${
-                      health?.boot_id ? ` (Boot ${health.boot_id})` : ''
-                    }${!freshness.isFresh ? ' · Frozen (Stale)' : ''}`
-                  : 'Unavailable',
-            },
-            { label: 'Last Heartbeat', value: heartbeatAgeText },
-            {
-              label: 'Overall System',
-              value: `${capabilities.healthLabel} · controls_ready: ${
-                health ? String(health.controls_ready) : 'false'
-              } · ${
-                handshake.confirmedSessionId === health?.session_id
-                  ? 'Browser handshake verified'
-                  : 'Browser handshake unverified'
-              }`,
-            },
-          ].map((item, idx, arr) => (
-            <div
-              key={item.label}
-              className={`bg-white dark:bg-[#111827] px-4 py-3 flex flex-col justify-between gap-1 ${
-                idx === arr.length - 1 ? 'sm:col-span-2 lg:col-span-3' : ''
-              }`}
-            >
-              <dt className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                {item.label}
-              </dt>
-              <dd className="text-xs sm:text-sm font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100 break-words">
-                {item.value}
-              </dd>
-            </div>
-          ))}
+          {statusItems.map((item, idx, arr) => {
+            const isChanged = Boolean(changedFields[item.label]);
+            return (
+              <div
+                key={item.label}
+                className={`px-4 py-3 flex flex-col justify-between gap-1 transition-colors duration-300 ${
+                  isChanged
+                    ? 'bg-sky-50 dark:bg-sky-950/40'
+                    : 'bg-white dark:bg-[#111827]'
+                } ${idx === arr.length - 1 ? 'sm:col-span-2 lg:col-span-3' : ''}`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    {item.label}
+                  </dt>
+                  {isChanged && (
+                    <span className="text-[10px] font-mono font-semibold text-sky-600 dark:text-sky-400">
+                      Updated
+                    </span>
+                  )}
+                </div>
+                <dd
+                  className={`text-xs sm:text-sm font-mono tabular-nums font-medium break-words ${toneTextClass(
+                    item.tone
+                  )}`}
+                >
+                  {item.value}
+                </dd>
+              </div>
+            );
+          })}
         </dl>
       </section>
 
