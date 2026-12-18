@@ -87,6 +87,15 @@ export function sanitizeSerialMessage(raw: unknown): string {
   if (trimmed.startsWith('data:image/') || (trimmed.startsWith('/9j/') && trimmed.length > 80)) {
     return '[omitted binary image payload]';
   }
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.includes('wifi_pass') ||
+    lower.includes('password=') ||
+    lower.includes('psk=') ||
+    lower.includes('nvs_blob:')
+  ) {
+    return '[omitted sensitive credential/NVS line]';
+  }
   if (trimmed.length > 512) {
     return `${trimmed.slice(0, 509)}...`;
   }

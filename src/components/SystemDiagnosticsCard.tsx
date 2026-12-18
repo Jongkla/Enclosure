@@ -396,7 +396,7 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
             >
               <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>
-                Expected firmware &ldquo;{EXPECTED_FIRMWARE_VERSION}&rdquo; — update firmware to enable full diagnostic checks.
+                Expected firmware &ldquo;camera-tuning-1.2&rdquo; (or &ldquo;{EXPECTED_FIRMWARE_VERSION}&rdquo;) — update firmware to enable full diagnostic checks.
               </span>
             </div>
           ) : capabilities.diagnosticsComplete && !capabilities.controlsReady ? (

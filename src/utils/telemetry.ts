@@ -1,3 +1,5 @@
+import { parseStrictCameraSettings, type CameraSettings } from './cameraTuning';
+
 export type CaptureTrigger = 'motion' | 'manual' | 'probe_sweep' | 'scheduled';
 
 export type LogCaptureSource = 'Manual' | 'Scheduled' | 'Motion';
@@ -13,6 +15,11 @@ export interface EnclosureLog {
   session_id?: string | null;
   capture_id?: string | null;
   capture_source?: LogCaptureSource | null;
+  width?: number | null;
+  height?: number | null;
+  jpeg_bytes?: number | null;
+  camera_settings?: CameraSettings | null;
+  camera_settings_applied?: boolean | null;
   image: string;
 }
 
@@ -655,6 +662,24 @@ export function parseEnclosureSnapshot(
         ? item.capture_id.trim()
         : null;
 
+    const rawWidth = Number(item.width);
+    const width =
+      item.width !== undefined && Number.isInteger(rawWidth) && rawWidth > 0 ? rawWidth : undefined;
+    const rawHeight = Number(item.height);
+    const height =
+      item.height !== undefined && Number.isInteger(rawHeight) && rawHeight > 0
+        ? rawHeight
+        : undefined;
+    const rawJpegBytes = Number(item.jpeg_bytes);
+    const jpegBytes =
+      item.jpeg_bytes !== undefined && Number.isInteger(rawJpegBytes) && rawJpegBytes >= 0
+        ? rawJpegBytes
+        : undefined;
+    const cameraSettings =
+      item.camera_settings !== undefined ? parseStrictCameraSettings(item.camera_settings) : undefined;
+    const cameraSettingsApplied =
+      typeof item.camera_settings_applied === 'boolean' ? item.camera_settings_applied : undefined;
+
     entries.push({
       id,
       timestamp,
@@ -666,6 +691,13 @@ export function parseEnclosureSnapshot(
       ...(sessionId ? { session_id: sessionId } : {}),
       ...(captureId ? { capture_id: captureId } : {}),
       ...(captureSource ? { capture_source: captureSource } : {}),
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
+      ...(jpegBytes !== undefined ? { jpeg_bytes: jpegBytes } : {}),
+      ...(cameraSettings !== undefined ? { camera_settings: cameraSettings } : {}),
+      ...(cameraSettingsApplied !== undefined
+        ? { camera_settings_applied: cameraSettingsApplied }
+        : {}),
       image: typeof item.image === 'string' ? item.image : '',
     });
   }

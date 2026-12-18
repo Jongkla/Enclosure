@@ -10,6 +10,7 @@ import {
   set,
   update,
   push,
+  serverTimestamp,
 } from './firebase.js';
 import {
   type EnclosureLog,
@@ -35,6 +36,24 @@ import {
   findManualCaptureMatch,
   buildCommandLogPayload,
 } from './utils/telemetry';
+import {
+  type CameraConfigTrackerState,
+  type CameraSettings,
+  type TestCaptureTrialState,
+  NIGHT_VISION_PRESET,
+  TEST_CAPTURE_TIMEOUT_MS,
+  applyCameraDraftChange,
+  areCameraSettingsEqual,
+  beginCameraConfigRequest,
+  buildCameraConfigCommand,
+  cloneCameraSettings,
+  createInitialCameraConfigTrackerState,
+  findTestCaptureTrialMatch,
+  getPresetSettings,
+  reconcileCameraConfigTracker,
+  validateCameraSettings,
+  verifyTestCaptureTrialSettings,
+} from './utils/cameraTuning';
 import { useDeviceDiagnostics } from './hooks/useDeviceDiagnostics';
 import {
   type DiagnosticLogEntry,
@@ -50,6 +69,7 @@ import { TelemetryLogTable } from './components/TelemetryLogTable';
 import { CapturePreviewModal } from './components/CapturePreviewModal';
 import { SerialMonitorTab } from './components/SerialMonitorTab';
 import { DiagnosticsTab } from './components/DiagnosticsTab';
+import { CameraConfigTab } from './components/CameraConfigTab';
 
 const COMMAND_LABELS: Record<RemoteCommandKey, string> = {
   capture_now: 'Manual Capture',
@@ -109,6 +129,25 @@ export default function App() {
   );
   const [diagnosticLogs, setDiagnosticLogs] = useState<DiagnosticLogEntry[]>([]);
   const activeDiagnosticFingerprintsRef = useRef<Set<string>>(new Set());
+
+  const [cameraDraft, setCameraDraft] = useState<CameraSettings>(() =>
+    cloneCameraSettings(NIGHT_VISION_PRESET)
+  );
+  const [isCameraDraftDirty, setIsCameraDraftDirty] = useState(false);
+  const hasInitializedCameraDraftRef = useRef(false);
+  const isCameraDraftDirtyRef = useRef(false);
+  isCameraDraftDirtyRef.current = isCameraDraftDirty;
+
+  const [cameraConfigTracker, setCameraConfigTracker] = useState<CameraConfigTrackerState>(() =>
+    createInitialCameraConfigTrackerState()
+  );
+  const cameraConfigTrackerRef = useRef<CameraConfigTrackerState>(cameraConfigTracker);
+  cameraConfigTrackerRef.current = cameraConfigTracker;
+
+  const [testCaptureTrial, setTestCaptureTrial] = useState<TestCaptureTrialState | null>(null);
+  const testCaptureTrialRef = useRef<TestCaptureTrialState | null>(testCaptureTrial);
+  testCaptureTrialRef.current = testCaptureTrial;
+  const diagnosticHealthRef = useRef<ReturnType<typeof useDeviceDiagnostics>['health']>(null);
 
   const prevControlRef = useRef<DeviceControlState>({ ...DEFAULT_DEVICE_CONTROL });
   const pendingSinceRef = useRef<Partial<Record<RemoteCommandKey, number>>>({});
@@ -238,13 +277,51 @@ export default function App() {
       probeSweepWindowRef.current.active = false;
       pendingSinceRef.current = {};
       setTimedOutCommand(null);
+
+      // Cancel any in-flight camera_config or test capture trial on session change
+      const currentTracker = cameraConfigTrackerRef.current;
+      if (currentTracker.pending || currentTracker.unconfirmedTimeoutRequest) {
+        const reconciled = reconcileCameraConfigTracker({
+          tracker: currentTracker,
+          sessionId: newSessionId,
+          heartbeatFresh: true,
+          firebaseConnected: true,
+          cameraConfig: null,
+          nowMs: Date.now(),
+        });
+        cameraConfigTrackerRef.current = reconciled;
+        setCameraConfigTracker(reconciled);
+      }
+
+      const activeTrial = testCaptureTrialRef.current;
+      if (activeTrial && activeTrial.active && activeTrial.sessionId !== newSessionId) {
+        const cancelledTrial: TestCaptureTrialState = {
+          ...activeTrial,
+          active: false,
+          status: 'failed',
+          message: `Test capture trial cancelled: ESP32 started new session (${newSessionId}).`,
+        };
+        testCaptureTrialRef.current = cancelledTrial;
+        setTestCaptureTrial(cancelledTrial);
+      }
     },
     [clearManualCaptureGraceTimer, clearProbeSweepDelayTimer]
   );
 
+  const cameraDraftValidation = useMemo(() => validateCameraSettings(cameraDraft), [cameraDraft]);
+  const lastKnownFirmwareSettings = diagnosticHealthRef.current?.camera_config?.settings ?? null;
+  const computedHasUnsavedCameraDraft =
+    isCameraDraftDirty ||
+    (lastKnownFirmwareSettings !== null &&
+      !areCameraSettingsEqual(cameraDraft, lastKnownFirmwareSettings));
+
   const diagnostics = useDeviceDiagnostics({
     liveStatus,
     onSessionChange: handleDiagnosticSessionChange,
+    hasPendingManualCapture: deviceControl.capture_now,
+    hasPendingCameraConfig: cameraConfigTracker.pending !== null,
+    hasUnsavedCameraDraft: computedHasUnsavedCameraDraft,
+    cameraDraftValid: cameraDraftValidation.valid,
   });
   const {
     capabilities,
@@ -252,9 +329,226 @@ export default function App() {
     freshness: diagnosticFreshness,
   } = diagnostics;
 
-  const diagnosticHealthRef = useRef(diagnosticHealth);
   diagnosticHealthRef.current = diagnosticHealth;
   const hasFirebaseConnectedRef = useRef(false);
+
+  const firmwareCameraSettings = diagnosticHealth?.camera_config?.settings ?? null;
+  const hasUnsavedCameraDraft = useMemo(() => {
+    if (firmwareCameraSettings) {
+      return !areCameraSettingsEqual(cameraDraft, firmwareCameraSettings);
+    }
+    return isCameraDraftDirty;
+  }, [cameraDraft, firmwareCameraSettings, isCameraDraftDirty]);
+
+  // Populate editable draft from firmware only on initial load or when user has not edited draft
+  useEffect(() => {
+    if (!firmwareCameraSettings) {
+      return;
+    }
+    if (!hasInitializedCameraDraftRef.current && !isCameraDraftDirtyRef.current) {
+      hasInitializedCameraDraftRef.current = true;
+      setCameraDraft(cloneCameraSettings(firmwareCameraSettings));
+    }
+  }, [firmwareCameraSettings]);
+
+  // Reconcile pending or timed-out camera_config requests from /device_health/camera_config
+  useEffect(() => {
+    const current = cameraConfigTrackerRef.current;
+    if (!current.pending && !current.unconfirmedTimeoutRequest) {
+      return;
+    }
+    const next = reconcileCameraConfigTracker({
+      tracker: current,
+      sessionId: diagnosticHealth?.session_id ?? null,
+      heartbeatFresh: diagnosticFreshness.isFresh,
+      firebaseConnected: capabilities.firebaseConnected,
+      cameraConfig: diagnosticHealth?.camera_config ?? null,
+      nowMs: Date.now(),
+    });
+    if (next !== current) {
+      cameraConfigTrackerRef.current = next;
+      setCameraConfigTracker(next);
+      if (next.outcome.kind === 'applied_saved' && diagnosticHealth?.camera_config?.settings) {
+        isCameraDraftDirtyRef.current = false;
+        setIsCameraDraftDirty(false);
+        setCameraDraft(cloneCameraSettings(diagnosticHealth.camera_config.settings));
+      }
+    }
+  }, [
+    diagnosticHealth,
+    diagnosticFreshness.isFresh,
+    capabilities.firebaseConnected,
+  ]);
+
+  // 1s watchdog for 45s camera_config unconfirmed timeout
+  useEffect(() => {
+    if (!cameraConfigTracker.pending) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const current = cameraConfigTrackerRef.current;
+      if (!current.pending) return;
+      const next = reconcileCameraConfigTracker({
+        tracker: current,
+        sessionId: diagnosticHealthRef.current?.session_id ?? null,
+        heartbeatFresh: diagnosticFreshness.isFresh,
+        firebaseConnected: capabilities.firebaseConnected,
+        cameraConfig: diagnosticHealthRef.current?.camera_config ?? null,
+        nowMs: Date.now(),
+      });
+      if (next !== current) {
+        cameraConfigTrackerRef.current = next;
+        setCameraConfigTracker(next);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [
+    cameraConfigTracker.pending,
+    diagnosticFreshness.isFresh,
+    capabilities.firebaseConnected,
+  ]);
+
+  // Track Test Capture Trial lifecycle (capture_now ack -> /enclosure_logs JPEG upload -> browser Image decode -> strict 14-field verification)
+  useEffect(() => {
+    const trial = testCaptureTrialRef.current;
+    if (!trial || !trial.active) {
+      return;
+    }
+
+    if (
+      diagnosticHealth?.session_id &&
+      diagnosticHealth.session_id !== trial.sessionId
+    ) {
+      const cancelled: TestCaptureTrialState = {
+        ...trial,
+        active: false,
+        status: 'failed',
+        message: `Test capture trial cancelled: ESP32 started new session (${diagnosticHealth.session_id}).`,
+      };
+      testCaptureTrialRef.current = cancelled;
+      setTestCaptureTrial(cancelled);
+      return;
+    }
+
+    if (
+      diagnosticHealth?.last_capture_source === 'Manual' &&
+      diagnosticHealth.last_capture_status === 'fail' &&
+      diagnosticHealth.last_capture_id &&
+      !trial.baselineCaptureIds.has(diagnosticHealth.last_capture_id) &&
+      trial.status !== 'decoding'
+    ) {
+      const failedTrial: TestCaptureTrialState = {
+        ...trial,
+        active: false,
+        status: 'failed',
+        matchedCaptureId: diagnosticHealth.last_capture_id,
+        message: `ESP32 reported capture/upload failed (${diagnosticHealth.last_capture_id}).`,
+      };
+      testCaptureTrialRef.current = failedTrial;
+      setTestCaptureTrial(failedTrial);
+      return;
+    }
+
+    if (trial.status === 'waiting_ack' && !deviceControl.capture_now && Date.now() - trial.startedAtMs > 500) {
+      const capturing: TestCaptureTrialState = {
+        ...trial,
+        status: 'capturing_uploading',
+        message: 'ESP32 acknowledged capture_now — waiting for JPEG frame on /enclosure_logs...',
+      };
+      testCaptureTrialRef.current = capturing;
+      setTestCaptureTrial(capturing);
+      return;
+    }
+
+    if (trial.status === 'decoding') {
+      return;
+    }
+
+    const matched = findTestCaptureTrialMatch(rawLogs, trial, (img) => Boolean(formatImageSrc(img)));
+    if (!matched) {
+      return;
+    }
+
+    const imgSrc = formatImageSrc(matched.image);
+    if (!imgSrc) {
+      return;
+    }
+
+    const decodingTrial: TestCaptureTrialState = {
+      ...trial,
+      status: 'decoding',
+      matchedLogId: matched.id,
+      matchedCaptureId: matched.capture_id ?? null,
+      message: 'Capture arrived — verifying JPEG decode in browser...',
+    };
+    testCaptureTrialRef.current = decodingTrial;
+    setTestCaptureTrial(decodingTrial);
+
+    let cancelled = false;
+    const probeImg = new Image();
+    probeImg.referrerPolicy = 'no-referrer';
+    probeImg.onload = () => {
+      if (cancelled) return;
+      if (probeImg.naturalWidth <= 0 || probeImg.naturalHeight <= 0) {
+        const badDims: TestCaptureTrialState = {
+          ...decodingTrial,
+          active: false,
+          status: 'failed',
+          message: 'Test capture image decoded with empty dimensions.',
+        };
+        testCaptureTrialRef.current = badDims;
+        setTestCaptureTrial(badDims);
+        return;
+      }
+      const verification = verifyTestCaptureTrialSettings(matched, trial.expectedSettings);
+      const finished: TestCaptureTrialState = {
+        ...decodingTrial,
+        active: false,
+        status: verification.verified ? 'verified' : 'unverified_profile',
+        message: verification.reason,
+      };
+      testCaptureTrialRef.current = finished;
+      setTestCaptureTrial(finished);
+    };
+    probeImg.onerror = () => {
+      if (cancelled) return;
+      const errTrial: TestCaptureTrialState = {
+        ...decodingTrial,
+        active: false,
+        status: 'failed',
+        message: 'Test capture payload failed browser JPEG decoding.',
+      };
+      testCaptureTrialRef.current = errTrial;
+      setTestCaptureTrial(errTrial);
+    };
+    probeImg.src = imgSrc;
+
+    return () => {
+      cancelled = true;
+    };
+  }, [rawLogs, diagnosticHealth, deviceControl.capture_now]);
+
+  // 60s timeout watchdog for active Test Capture Trial
+  useEffect(() => {
+    if (!testCaptureTrial || !testCaptureTrial.active) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const current = testCaptureTrialRef.current;
+      if (!current || !current.active) return;
+      if (Date.now() - current.startedAtMs >= TEST_CAPTURE_TIMEOUT_MS) {
+        const timedOut: TestCaptureTrialState = {
+          ...current,
+          active: false,
+          status: 'timeout',
+          message: 'Timed out after 60s waiting for test capture JPEG upload & browser verification.',
+        };
+        testCaptureTrialRef.current = timedOut;
+        setTestCaptureTrial(timedOut);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [testCaptureTrial]);
 
   useEffect(() => {
     if (!isFirebaseConfigured) {
@@ -1235,6 +1529,216 @@ export default function App() {
     setSelectedLog(null);
   }, []);
 
+  const handleSelectCameraPreset = useCallback((preset: 'night' | 'normal') => {
+    isCameraDraftDirtyRef.current = true;
+    setIsCameraDraftDirty(true);
+    setCameraDraft(getPresetSettings(preset));
+  }, []);
+
+  const handleRestoreRecommendedNight = useCallback(() => {
+    isCameraDraftDirtyRef.current = true;
+    setIsCameraDraftDirty(true);
+    setCameraDraft(getPresetSettings('night'));
+  }, []);
+
+  const handleChangeCameraDraftField = useCallback(
+    (patch: Partial<Omit<CameraSettings, 'preset'>>) => {
+      isCameraDraftDirtyRef.current = true;
+      setIsCameraDraftDirty(true);
+      setCameraDraft((prev) => applyCameraDraftChange(prev, patch));
+    },
+    []
+  );
+
+  const handleApplyCameraConfig = useCallback(async () => {
+    if (cameraConfigTrackerRef.current.pending !== null) {
+      return;
+    }
+
+    if (!isFirebaseConfigured || !database) {
+      return;
+    }
+
+    if (!capabilities.canApplyCameraConfig || !diagnosticHealth) {
+      const rejectedTracker: CameraConfigTrackerState = {
+        pending: null,
+        unconfirmedTimeoutRequest: null,
+        outcome: {
+          kind: 'write_error',
+          requestId: null,
+          sessionId: diagnosticHealth?.session_id ?? null,
+          message:
+            capabilities.cameraConfigDisableReason ??
+            'Cannot apply camera settings until device diagnostics, handshake, and controls_ready pass.',
+          updatedAtMs: Date.now(),
+        },
+      };
+      cameraConfigTrackerRef.current = rejectedTracker;
+      setCameraConfigTracker(rejectedTracker);
+      return;
+    }
+
+    const requestId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `cam-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+    let commandPayload;
+    try {
+      commandPayload = buildCameraConfigCommand({
+        requestId,
+        sessionId: diagnosticHealth.session_id,
+        settings: cameraDraft,
+        sentAt: serverTimestamp(),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Invalid camera settings draft.';
+      const invalidTracker: CameraConfigTrackerState = {
+        pending: null,
+        unconfirmedTimeoutRequest: null,
+        outcome: {
+          kind: 'rejected',
+          requestId,
+          sessionId: diagnosticHealth.session_id,
+          message: msg,
+          updatedAtMs: Date.now(),
+        },
+      };
+      cameraConfigTrackerRef.current = invalidTracker;
+      setCameraConfigTracker(invalidTracker);
+      return;
+    }
+
+    const nextTracker = beginCameraConfigRequest({
+      id: requestId,
+      sessionId: diagnosticHealth.session_id,
+      settings: commandPayload.settings,
+      submittedAtMs: Date.now(),
+    });
+    cameraConfigTrackerRef.current = nextTracker;
+    setCameraConfigTracker(nextTracker);
+    setFirebaseError(null);
+
+    try {
+      await update(ref(database, 'device_control'), {
+        camera_config: commandPayload,
+      });
+    } catch (error) {
+      const msg =
+        error instanceof Error ? error.message : 'Failed to write /device_control/camera_config.';
+      const failedTracker: CameraConfigTrackerState = {
+        pending: null,
+        unconfirmedTimeoutRequest: null,
+        outcome: {
+          kind: 'write_error',
+          requestId,
+          sessionId: diagnosticHealth.session_id,
+          message: `Firebase write error: ${msg}`,
+          updatedAtMs: Date.now(),
+        },
+      };
+      cameraConfigTrackerRef.current = failedTracker;
+      setCameraConfigTracker(failedTracker);
+      setFirebaseError(msg);
+    }
+  }, [
+    capabilities.canApplyCameraConfig,
+    capabilities.cameraConfigDisableReason,
+    diagnosticHealth,
+    cameraDraft,
+  ]);
+
+  const handleTakeTestCapture = useCallback(async () => {
+    if (!isFirebaseConfigured || !database) {
+      return;
+    }
+    if (
+      !capabilities.canTakeTestCapture ||
+      !diagnosticHealth ||
+      !diagnosticHealth.camera_config?.settings ||
+      !diagnosticHealth.camera_config.sensor_applied
+    ) {
+      setTestCaptureTrial({
+        active: false,
+        sessionId: diagnosticHealth?.session_id ?? '',
+        expectedSettings: cameraDraft,
+        baselineLogIds: new Set(),
+        baselineCaptureIds: new Set(),
+        startedAtMs: Date.now(),
+        status: 'failed',
+        matchedLogId: null,
+        matchedCaptureId: null,
+        message:
+          capabilities.testCaptureDisableReason ??
+          'Apply & save camera settings first and verify sensor status before taking a test capture.',
+      });
+      return;
+    }
+
+    const baselineLogIds = new Set(rawLogsRef.current.map((l) => l.id));
+    const baselineCaptureIds = new Set(
+      rawLogsRef.current
+        .map((l) => l.capture_id)
+        .filter((cid): cid is string => typeof cid === 'string' && cid.length > 0)
+    );
+    if (diagnosticHealth.last_capture_id) {
+      baselineCaptureIds.add(diagnosticHealth.last_capture_id);
+    }
+
+    const initialTrial: TestCaptureTrialState = {
+      active: true,
+      sessionId: diagnosticHealth.session_id,
+      expectedSettings: cloneCameraSettings(diagnosticHealth.camera_config.settings),
+      baselineLogIds,
+      baselineCaptureIds,
+      startedAtMs: Date.now(),
+      status: 'waiting_ack',
+      matchedLogId: null,
+      matchedCaptureId: null,
+      message: 'Sending Manual Capture request (capture_now: true) without altering Flash LED...',
+    };
+    testCaptureTrialRef.current = initialTrial;
+    setTestCaptureTrial(initialTrial);
+
+    pendingSinceRef.current.capture_now = Date.now();
+    manualResetKeysRef.current.delete('capture_now');
+    clearManualCaptureGraceTimer();
+    manualCaptureWindowRef.current = {
+      active: true,
+      baselineIds: new Set(rawLogsRef.current.map((l) => l.id)),
+      startedAtSec: Math.floor(Date.now() / 1000),
+      sessionId: diagnosticHealth.session_id,
+      baselineLastCaptureId: diagnosticHealth.last_capture_id ?? null,
+      matchedLogId: null,
+      acknowledgedAtMs: null,
+      ackTimeLabel: null,
+    };
+
+    try {
+      await update(ref(database, 'device_control'), { capture_now: true });
+    } catch (error) {
+      delete pendingSinceRef.current.capture_now;
+      manualCaptureWindowRef.current.active = false;
+      const msg =
+        error instanceof Error ? error.message : 'Failed to write capture_now to Firebase.';
+      const failedTrial: TestCaptureTrialState = {
+        ...initialTrial,
+        active: false,
+        status: 'failed',
+        message: `Failed to trigger test capture: ${msg}`,
+      };
+      testCaptureTrialRef.current = failedTrial;
+      setTestCaptureTrial(failedTrial);
+      setFirebaseError(msg);
+    }
+  }, [
+    capabilities.canTakeTestCapture,
+    capabilities.testCaptureDisableReason,
+    diagnosticHealth,
+    cameraDraft,
+    clearManualCaptureGraceTimer,
+  ]);
+
   const handleSimulateEntry = (motion: boolean) => {
     setRawLogs((prev) => {
       const next = createSimulatedEntry(prev, motion);
@@ -1348,6 +1852,25 @@ export default function App() {
             captureError={diagnostics.captureError}
             diagnosticLogs={diagnosticLogs}
             onClearDiagnosticLogs={handleClearDiagnosticLogs}
+          />
+        ) : activeTab === 'camera' ? (
+          <CameraConfigTab
+            isFirebaseConfigured={isFirebaseConfigured}
+            health={diagnosticHealth}
+            freshness={diagnosticFreshness}
+            capabilities={capabilities}
+            draft={cameraDraft}
+            hasUnsavedChanges={hasUnsavedCameraDraft}
+            isApplyingConfig={cameraConfigTracker.pending !== null}
+            configOutcome={cameraConfigTracker.outcome}
+            testCaptureTrial={testCaptureTrial}
+            logs={logs}
+            onSelectPreset={handleSelectCameraPreset}
+            onRestoreRecommendedNight={handleRestoreRecommendedNight}
+            onChangeDraftField={handleChangeCameraDraftField}
+            onApplyAndSave={() => void handleApplyCameraConfig()}
+            onTakeTestCapture={() => void handleTakeTestCapture()}
+            onPreviewLog={handleExpandLog}
           />
         ) : activeTab === 'serial' ? (
           <SerialMonitorTab
