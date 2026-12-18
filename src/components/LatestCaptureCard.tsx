@@ -6,7 +6,7 @@ import {
   formatTimestamp,
   getCorrosionStatus,
   getLogTrigger,
-  isValidResistanceReading,
+  isLogProbeValid,
 } from '../utils/telemetry';
 
 interface LatestCaptureCardProps {
@@ -30,9 +30,7 @@ export const LatestCaptureCard = memo(function LatestCaptureCard({
 
   const formattedTime = latestLog ? formatTimestamp(latestLog.timestamp) : null;
   const trigger = latestLog ? getLogTrigger(latestLog) : null;
-  const hasValidResistance = latestLog
-    ? isValidResistanceReading(latestLog.resistance_ohms)
-    : false;
+  const hasValidResistance = latestLog ? isLogProbeValid(latestLog) : false;
   const corrosion =
     latestLog && hasValidResistance ? getCorrosionStatus(latestLog.corrosion_drift_pct) : null;
   const showImage = Boolean(imageSrc && !imageFailed);
@@ -185,7 +183,7 @@ export const LatestCaptureCard = memo(function LatestCaptureCard({
               {latestLog && hasValidResistance && corrosion
                 ? `${latestLog.resistance_ohms.toFixed(3)} Ω · ${corrosion.label}`
                 : latestLog
-                  ? 'Probe Open / Invalid'
+                  ? 'Unavailable'
                   : '—'}
             </dd>
           </div>

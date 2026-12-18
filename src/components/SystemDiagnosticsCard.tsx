@@ -1,9 +1,9 @@
 import { memo } from 'react';
 import {
   Camera,
-  Cpu,
   Activity,
   Radio,
+  Globe,
   ShieldCheck,
   AlertTriangle,
   ShieldAlert,
@@ -16,12 +16,14 @@ import {
   ImageOff,
 } from 'lucide-react';
 import {
+  type BrowserHandshakeState,
   type CameraDecodeStatus,
   type DecodedDiagnosticImage,
   type DeviceHealthData,
   type DiagnosticProgressInfo,
   type HardwareCapabilities,
   type HeartbeatFreshness,
+  EXPECTED_FIRMWARE_VERSION,
   formatBytes,
   formatEpochMs,
 } from '../utils/diagnostics';
@@ -34,6 +36,7 @@ interface SystemDiagnosticsCardProps {
   cameraDecodeError: string | null;
   freshness: HeartbeatFreshness;
   progress: DiagnosticProgressInfo;
+  handshake: BrowserHandshakeState;
   capabilities: HardwareCapabilities;
   healthError: string | null;
   captureError: string | null;
@@ -47,6 +50,7 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
   cameraDecodeError,
   freshness,
   progress,
+  handshake,
   capabilities,
   healthError,
   captureError,
@@ -55,7 +59,8 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
     return null;
   }
 
-  const { connectivityStatus, connectivityLabel, healthStatus, healthLabel } = capabilities;
+  const { connectivityStatus, connectivityLabel, healthStatus, healthLabel, websiteLink } =
+    capabilities;
 
   const connectivityBadge = (() => {
     if (connectivityStatus === 'online') {
@@ -63,6 +68,14 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
         classes:
           'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800/70',
         icon: <Wifi className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+        label: connectivityLabel,
+      };
+    }
+    if (connectivityStatus === 'delayed') {
+      return {
+        classes:
+          'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70',
+        icon: <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
         label: connectivityLabel,
       };
     }
@@ -92,6 +105,8 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
           label: healthLabel,
         };
       case 'degraded':
+      case 'delayed':
+      case 'legacy_firmware':
         return {
           classes:
             'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800/70',
@@ -136,9 +151,10 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
 
   const cameraBadge = (() => {
     if (!health) return { text: 'Pending', tone: 'pending' as const };
+    if (!health.isOptimizedFirmware) return { text: 'Unavailable', tone: 'warn' as const };
     if (health.camera_local === 'pass' && cameraUploadFailedOrUnverified) {
       return {
-        text: health.camera_upload === 'fail' ? 'Upload Failed' : 'Upload Unverified',
+        text: health.camera_upload === 'fail' ? 'Transfer Failed' : 'Transfer Unverified',
         tone: 'warn' as const,
       };
     }
@@ -146,12 +162,16 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
       return { text: 'Failed', tone: 'fail' as const };
     }
     if (
-      health.camera === 'pass' &&
       health.camera_local === 'pass' &&
       health.camera_upload === 'pass' &&
-      cameraDecodeStatus === 'verified'
+      health.camera === 'pass' &&
+      cameraDecodeStatus === 'verified' &&
+      health.camera_received
     ) {
-      return { text: 'Passed', tone: 'pass' as const };
+      return { text: 'Verified', tone: 'pass' as const };
+    }
+    if (cameraDecodeStatus === 'verified' && !health.camera_received) {
+      return { text: 'Awaiting Ack', tone: 'pending' as const };
     }
     if (cameraDecodeStatus === 'decoding') {
       return { text: 'Decoding JPEG...', tone: 'pending' as const };
@@ -159,25 +179,30 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
     return { text: 'Pending', tone: 'pending' as const };
   })();
 
-  const inaBadge = (() => {
+  const corrosionStartupBadge = (() => {
     if (!health) return { text: 'Pending', tone: 'pending' as const };
-    if (health.ina219 === 'pass') return { text: 'Passed', tone: 'pass' as const };
-    if (health.ina219 === 'fail') return { text: 'Failed', tone: 'fail' as const };
+    if (!health.isOptimizedFirmware) return { text: 'Unavailable', tone: 'warn' as const };
+    if (health.corrosion_sensor === 'pass') return { text: 'Passed', tone: 'pass' as const };
+    if (health.corrosion_sensor === 'fail') return { text: 'Failed', tone: 'fail' as const };
+    if (health.corrosion_sensor === 'unverified') return { text: 'Unverified', tone: 'warn' as const };
     return { text: 'Pending', tone: 'pending' as const };
   })();
 
-  const probeBadge = (() => {
+  const corrosionLiveBadge = (() => {
     if (!health) return { text: 'Pending', tone: 'pending' as const };
-    if (health.probe === 'pass') return { text: 'Passed', tone: 'pass' as const };
-    if (health.probe === 'fail') return { text: 'Failed', tone: 'fail' as const };
+    if (!health.isOptimizedFirmware) return { text: 'Unavailable', tone: 'warn' as const };
+    if (health.corrosion_live === 'pass') return { text: 'Valid', tone: 'pass' as const };
+    if (health.corrosion_live === 'fail') return { text: 'Invalid', tone: 'fail' as const };
     return { text: 'Pending', tone: 'pending' as const };
   })();
 
-  const radarBadge = (() => {
-    if (!health) return { text: 'Pending', tone: 'pending' as const };
-    if (health.radar === 'pass') return { text: 'Passed', tone: 'pass' as const };
-    if (health.radar === 'unverified') return { text: 'Unverified', tone: 'warn' as const };
-    return { text: 'Pending', tone: 'pending' as const };
+  const websiteBadge = (() => {
+    if (!capabilities.firebaseConnected) return { text: 'Disconnected', tone: 'fail' as const };
+    if (!health) return { text: 'Waiting', tone: 'pending' as const };
+    if (!health.isOptimizedFirmware) return { text: 'Unavailable', tone: 'warn' as const };
+    if (websiteLink.isVerified) return { text: 'Connected', tone: 'pass' as const };
+    if (websiteLink.state === 'stale') return { text: 'Stale', tone: 'warn' as const };
+    return { text: 'Unverified', tone: 'warn' as const };
   })();
 
   const renderCheckPill = (
@@ -236,6 +261,14 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
                 Session {health.session_id}
               </span>
             )}
+            {health?.firmware_version && (
+              <span
+                data-testid="diagnostics-firmware-version"
+                className="text-[11px] font-mono tabular-nums px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300"
+              >
+                FW {health.firmware_version}
+              </span>
+            )}
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 font-mono tabular-nums">
             Last Heartbeat:{' '}
@@ -243,9 +276,11 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
               ? `${formatEpochMs(health.heartbeat_at)}${
                   freshness.ageMs !== null && freshness.isFresh
                     ? ` (${Math.floor(freshness.ageMs / 1000)}s ago)`
-                    : freshness.isFutureInvalid
-                      ? ' (Invalid future timestamp)'
-                      : ' (Stale)'
+                    : freshness.isDelayed && freshness.ageMs !== null
+                      ? ` (${Math.floor(freshness.ageMs / 1000)}s ago · Delayed)`
+                      : freshness.isFutureInvalid
+                        ? ' (Invalid future timestamp)'
+                        : ' (Offline / Stale)'
                 }`
               : 'Awaiting /device_health heartbeat'}
             {health ? ` · NTP Clock: ${health.clock_synced ? 'Synced' : 'Unsynced'}` : ''}
@@ -276,7 +311,7 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
         </div>
       </div>
 
-      {/* Connectivity / Permission / Controls-Reset / Degraded Notices */}
+      {/* Connectivity / Firmware / Permission / Controls-Reset / Degraded Notices */}
       {(healthError || captureError) && (
         <div
           role="alert"
@@ -303,6 +338,18 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
             failure). Hardware controls disabled.
           </span>
         </div>
+      ) : freshness.isDelayed ? (
+        <div
+          role="status"
+          data-testid="diagnostics-connectivity-banner"
+          className="px-5 py-2.5 border-b border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-xs font-medium text-amber-800 dark:text-amber-300 flex items-center gap-2"
+        >
+          <Clock className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>
+            Heartbeat delayed — last known data ({Math.floor((freshness.ageMs ?? 0) / 1000)}s since
+            last heartbeat). Remote commands disabled until a fresh heartbeat arrives.
+          </span>
+        </div>
       ) : !freshness.isFresh ? (
         <div
           role="alert"
@@ -313,6 +360,18 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
           <span>
             {freshness.reason ?? 'Device offline / waiting for fresh heartbeat'} — showing last known
             diagnostic results while hardware commands remain disabled.
+          </span>
+        </div>
+      ) : health && !health.isOptimizedFirmware ? (
+        <div
+          role="alert"
+          data-testid="diagnostics-legacy-firmware-banner"
+          className="px-5 py-2.5 border-b border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-xs font-medium text-amber-800 dark:text-amber-300 flex items-center gap-2"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>
+            Update firmware / feature unavailable: expected firmware_version &ldquo;
+            {EXPECTED_FIRMWARE_VERSION}&rdquo;. Missing diagnostic fields are not treated as passed.
           </span>
         </div>
       ) : capabilities.diagnosticsComplete && !capabilities.controlsReady ? (
@@ -329,28 +388,30 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
         </div>
       ) : null}
 
-      {capabilities.warnings.length > 0 && capabilities.diagnosticsComplete && (
-        <div
-          role="status"
-          data-testid="diagnostics-warnings-banner"
-          className={`px-5 py-2.5 border-b text-xs flex items-start gap-2 ${
-            capabilities.isSystemFault
-              ? 'border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-300'
-              : 'border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
-          }`}
-        >
-          {capabilities.isSystemFault ? (
-            <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-          ) : (
-            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-          )}
-          <div className="space-y-0.5">
-            {capabilities.warnings.map((warning) => (
-              <p key={warning}>{warning}</p>
-            ))}
+      {capabilities.warnings.length > 0 &&
+        health?.isOptimizedFirmware &&
+        capabilities.diagnosticsComplete && (
+          <div
+            role="status"
+            data-testid="diagnostics-warnings-banner"
+            className={`px-5 py-2.5 border-b text-xs flex items-start gap-2 ${
+              capabilities.isSystemFault
+                ? 'border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-300'
+                : 'border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
+            }`}
+          >
+            {capabilities.isSystemFault ? (
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            )}
+            <div className="space-y-0.5">
+              {capabilities.warnings.map((warning) => (
+                <p key={warning}>{warning}</p>
+              ))}
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
       {/* Progress & Firmware Message */}
       <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-[#0B0F17]/40 space-y-2">
@@ -365,12 +426,12 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
                   (healthStatus === 'checking' || healthStatus === 'waiting_verification')
                 ? `Last session interrupted while checking (${progress.percent}% · ${elapsedSec}s elapsed) — awaiting fresh heartbeat`
                 : healthStatus === 'waiting_verification'
-                  ? `Waiting for verification (${progress.percent}% · ${elapsedSec}s elapsed)`
+                  ? `Verifying diagnostic JPEG reception (${progress.percent}% · ${elapsedSec}s elapsed)`
                   : progress.overtime
-                    ? `Still in progress (${elapsedSec}s / ${durationSec}s target) — waiting for firmware completion`
+                    ? `Still in progress (${elapsedSec}s / ${durationSec}s window) — waiting for firmware completion`
                     : isCheckingPhase
                       ? `Checking hardware (${progress.percent}% · ${remainingSec}s remaining)`
-                      : `Completed in ${elapsedSec}s (${durationSec}s window) — automatic diagnostics run on Wi-Fi reconnect or recovery`}
+                      : `Startup check completed in ${elapsedSec}s (${durationSec}s window)`}
           </span>
           <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
             {health ? `${elapsedSec}s / ${durationSec}s` : '0s / 30s'}
@@ -383,7 +444,7 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
             className={`h-full transition-all duration-300 ${
               healthStatus === 'ready'
                 ? 'bg-emerald-500'
-                : healthStatus === 'degraded'
+                : healthStatus === 'degraded' || healthStatus === 'delayed' || healthStatus === 'legacy_firmware'
                   ? 'bg-amber-500'
                   : healthStatus === 'fault'
                     ? 'bg-rose-500'
@@ -403,7 +464,7 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
         )}
       </div>
 
-      {/* Four Hardware Checks Grid */}
+      {/* Four Subsystems Grid: ESP32-CAM, Unified Copper Corrosion Sensor, RCWL-0516 Radar, Website Communication */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800">
         {/* 1. ESP32-CAM */}
         <div className="p-4 flex flex-col justify-between gap-3" data-testid="diag-check-camera">
@@ -435,12 +496,13 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
                     {decodedImage.naturalWidth} × {decodedImage.naturalHeight} px
                   </p>
                   <p className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                    {formatBytes(decodedImage.jpegBytes)} JPEG decoded
+                    {formatBytes(decodedImage.jpegBytes)} JPEG ·{' '}
+                    {health?.camera_received ? 'Acked' : 'Awaiting ack'}
                   </p>
                 </>
               ) : health?.camera_local === 'pass' && cameraUploadFailedOrUnverified ? (
                 <p className="text-amber-700 dark:text-amber-300 leading-snug font-medium">
-                  Camera capture passed — Firebase image upload failed/not verified
+                  Camera capture passed; image transfer/reception unverified or failed
                 </p>
               ) : cameraDecodeError ? (
                 <p className="text-rose-600 dark:text-rose-400 leading-snug">
@@ -448,9 +510,9 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
                 </p>
               ) : (
                 <p className="text-slate-500 dark:text-slate-400 leading-snug">
-                  {health?.camera === 'pass' || health?.camera_upload === 'pass'
-                    ? 'Camera verification pending — awaiting matching session JPEG'
-                    : 'Awaiting fresh current-session JPEG capture'}
+                  {health?.camera_upload === 'pass'
+                    ? 'Awaiting matching session & capture_id JPEG'
+                    : 'Awaiting UXGA local capture & Firebase upload'}
                 </p>
               )}
               {health && (
@@ -460,79 +522,65 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
               )}
             </div>
           </div>
+
           <p className="text-[11px] text-slate-400 dark:text-slate-500">
-            Flash LED control is independent once controls_ready is true.
+            {health && health.last_capture_status === 'fail'
+              ? `Last capture failed (${health.last_capture_source})`
+              : health && health.last_capture_status === 'pass'
+                ? `Last capture passed (${health.last_capture_source})`
+                : 'Flash LED control is independent once controls_ready is true.'}
           </p>
         </div>
 
-        {/* 2. INA219 Sensor */}
-        <div className="p-4 flex flex-col justify-between gap-3" data-testid="diag-check-ina219">
+        {/* 2. Copper Corrosion Sensor (Single Unified Functional Unit) */}
+        <div className="p-4 flex flex-col justify-between gap-3" data-testid="diag-check-corrosion">
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-slate-100">
-              <Cpu className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
-              <span>INA219 I2C</span>
+              <Activity className="w-4 h-4 text-emerald-500 shrink-0" aria-hidden="true" />
+              <span>Copper Corrosion Sensor</span>
             </div>
-            {renderCheckPill(inaBadge.text, inaBadge.tone)}
+            {renderCheckPill(corrosionStartupBadge.text, corrosionStartupBadge.tone)}
           </div>
 
-          <div className="space-y-1">
-            <p className="text-xl font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-              {health ? health.ina_samples : 0}
-              <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
-                {' '}
-                / 5 checks
+          <div className="space-y-1.5">
+            <div className="flex items-baseline justify-between gap-2">
+              <p className="text-xl font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                {health ? health.probe_samples : 0}
+                <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
+                  {' '}
+                  / 5 valid
+                </span>
+              </p>
+              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                Attempts: {health ? health.attempts : 0}/5
               </span>
-            </p>
-            <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              Attempts: {health ? health.attempts : 0} / 5
-            </p>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-xs pt-1 border-t border-slate-100 dark:border-slate-800/80">
+              <span className="text-slate-500 dark:text-slate-400">Live Reading:</span>
+              {renderCheckPill(corrosionLiveBadge.text, corrosionLiveBadge.tone)}
+            </div>
           </div>
 
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            {health?.ina219 === 'fail'
-              ? 'I2C register communication failed on SDA 14 / SCL 15.'
-              : 'Verifies I2C bus register response independently of probe connection.'}
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+            Startup check and live reading are distinct; valid readings confirm circuit availability,
+            not calibrated R₀ accuracy.
           </p>
         </div>
 
-        {/* 3. Copper Corrosion Probe */}
-        <div className="p-4 flex flex-col justify-between gap-3" data-testid="diag-check-probe">
-          <div className="flex items-start justify-between gap-2">
-            <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-slate-100">
-              <Activity className="w-4 h-4 text-indigo-500 shrink-0" aria-hidden="true" />
-              <span>ER Copper Probe</span>
-            </div>
-            {renderCheckPill(probeBadge.text, probeBadge.tone)}
-          </div>
-
-          <div className="space-y-1">
-            <p className="text-xl font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100">
-              {health ? health.probe_samples : 0}
-              <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
-                {' '}
-                / 5 valid readings
-              </span>
-            </p>
-            <p className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              Attempts: {health ? health.attempts : 0} / 5
-            </p>
-          </div>
-
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            {health?.probe === 'fail'
-              ? 'Probe reading unavailable during startup; check wiring before calibrating.'
-              : 'Checks electrical resistance availability, not calibrated accuracy.'}
-          </p>
-        </div>
-
-        {/* 4. RCWL-0516 Radar */}
+        {/* 3. RCWL-0516 Radar (Monitoring Only — Not Mandatory) */}
         <div className="p-4 flex flex-col justify-between gap-3" data-testid="diag-check-radar">
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-slate-100">
-              <Radio className="w-4 h-4 text-amber-500 shrink-0" aria-hidden="true" />
+              <Radio className="w-4 h-4 text-sky-500 shrink-0" aria-hidden="true" />
               <span>RCWL-0516 Radar</span>
             </div>
-            {renderCheckPill(radarBadge.text, radarBadge.tone)}
+            <span
+              data-testid="radar-monitoring-badge"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium border whitespace-nowrap shrink-0 bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800/70"
+            >
+              <span>Monitoring enabled</span>
+            </span>
           </div>
 
           <div className="space-y-1 text-xs font-mono tabular-nums">
@@ -546,7 +594,11 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
                     : 'text-slate-700 dark:text-slate-200'
                 }`}
               >
-                {health ? (health.radar_out ? 'HIGH' : 'LOW') : '—'}
+                {health
+                  ? `${health.radar_out ? 'HIGH (Motion detected)' : 'LOW (No motion)'}${
+                      !freshness.isFresh ? ' · Last known' : ''
+                    }`
+                  : '—'}
               </span>
             </div>
             <div className="flex items-center justify-between">
@@ -561,11 +613,44 @@ export const SystemDiagnosticsCard = memo(function SystemDiagnosticsCard({
           </div>
 
           <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
-            {health?.radar === 'unverified'
-              ? 'Unverified / no test motion detected (not proof that the radar is defective).'
-              : health?.radar === 'pass'
-                ? 'Test rising edge detected (verifies response, not full range).'
-                : 'Move in front of the RCWL-0516 sensor and wait for OUT to return LOW before trying again.'}
+            Continuous passive intrusion monitor (GPIO LOW / 0 edges indicates idle state, not a
+            malfunction).
+          </p>
+        </div>
+
+        {/* 4. Website Communication Handshake */}
+        <div className="p-4 flex flex-col justify-between gap-3" data-testid="diag-check-website">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-slate-100">
+              <Globe className="w-4 h-4 text-indigo-500 shrink-0" aria-hidden="true" />
+              <span>Website Link</span>
+            </div>
+            {renderCheckPill(websiteBadge.text, websiteBadge.tone)}
+          </div>
+
+          <div className="space-y-1 text-xs font-mono tabular-nums">
+            <div className="flex items-center justify-between">
+              <span className="text-slate-500 dark:text-slate-400">Latency (RTT):</span>
+              <span
+                data-testid="website-link-rtt"
+                className="font-semibold text-slate-900 dark:text-slate-100"
+              >
+                {websiteLink.rttMs !== null ? `${websiteLink.rttMs} ms` : '—'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-slate-500 dark:text-slate-400">Link State:</span>
+              <span className="font-semibold text-slate-700 dark:text-slate-200">
+                {health ? health.website_state : 'waiting'}
+                {handshake.isLeaderTab ? ' · Active tab' : ' · Observer'}
+              </span>
+            </div>
+          </div>
+
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+            {websiteLink.isVerified
+              ? 'End-to-end probe → echo → ack confirmed with device.'
+              : 'Website link unverified — separate from local hardware checks.'}
           </p>
         </div>
       </div>

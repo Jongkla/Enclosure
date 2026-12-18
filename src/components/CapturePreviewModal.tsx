@@ -6,6 +6,7 @@ import {
   formatTimestamp,
   getCorrosionStatus,
   getLogTrigger,
+  isLogProbeValid,
 } from '../utils/telemetry';
 
 interface CapturePreviewModalProps {
@@ -38,7 +39,8 @@ export function CapturePreviewModal({ log, onClose }: CapturePreviewModalProps) 
 
   const time = formatTimestamp(log.timestamp);
   const trigger = getLogTrigger(log);
-  const corrosion = getCorrosionStatus(log.corrosion_drift_pct);
+  const validProbe = isLogProbeValid(log);
+  const corrosion = validProbe ? getCorrosionStatus(log.corrosion_drift_pct) : null;
   const showImage = Boolean(imageSrc && !imageFailed);
 
   return (
@@ -138,13 +140,15 @@ export function CapturePreviewModal({ log, onClose }: CapturePreviewModalProps) 
             <div>
               <dt className="text-slate-500 dark:text-slate-400">Probe Resistance</dt>
               <dd className="mt-1.5 text-sm font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
-                {log.resistance_ohms.toFixed(3)} Ω
+                {validProbe ? `${log.resistance_ohms.toFixed(3)} Ω` : 'Unavailable'}
               </dd>
             </div>
             <div>
               <dt className="text-slate-500 dark:text-slate-400">Corrosion Drift (ΔR / R₀)</dt>
               <dd className="mt-1.5 text-sm font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
-                {log.corrosion_drift_pct.toFixed(2)}% · {corrosion.label}
+                {validProbe && corrosion
+                  ? `${log.corrosion_drift_pct.toFixed(2)}% · ${corrosion.label}`
+                  : '—'}
               </dd>
             </div>
           </dl>

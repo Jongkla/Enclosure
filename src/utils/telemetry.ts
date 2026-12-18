@@ -1,5 +1,7 @@
 export type CaptureTrigger = 'motion' | 'manual' | 'probe_sweep' | 'scheduled';
 
+export type LogCaptureSource = 'Manual' | 'Scheduled' | 'Motion';
+
 export interface EnclosureLog {
   id: string;
   timestamp: number;
@@ -7,6 +9,10 @@ export interface EnclosureLog {
   trigger?: CaptureTrigger;
   resistance_ohms: number;
   corrosion_drift_pct: number;
+  probe_connected?: boolean;
+  session_id?: string | null;
+  capture_id?: string | null;
+  capture_source?: LogCaptureSource | null;
   image: string;
 }
 
@@ -32,6 +38,7 @@ export interface LiveStatusData {
   session_id: string | null;
   sample_seq: number | null;
   sampled_at: number | null;
+  sample_age_ms?: number | null;
 }
 
 export const DEFAULT_DEVICE_CONTROL: DeviceControlState = {
@@ -63,6 +70,54 @@ export function parseBaselineOhms(raw: unknown): number | null {
 
 export function isValidResistanceReading(resistance: number | null | undefined): resistance is number {
   return typeof resistance === 'number' && Number.isFinite(resistance) && resistance > 0;
+}
+
+export function isLogProbeValid(log: Pick<EnclosureLog, 'probe_connected' | 'resistance_ohms'> | null | undefined): boolean {
+  if (!log) return false;
+  if (log.probe_connected === false) return false;
+  return isValidResistanceReading(log.resistance_ohms);
+}
+
+export function isLiveStatusFresh(
+  liveStatus: LiveStatusData | null,
+  activeSessionId: string | null,
+  serverNowMs: number,
+  staleThresholdMs = 20000,
+  futureSkewMs = 15000
+): boolean {
+  if (!liveStatus) return false;
+  if (activeSessionId && liveStatus.session_id !== activeSessionId) {
+    return false;
+  }
+  if (
+    liveStatus.sampled_at !== null &&
+    (!Number.isFinite(liveStatus.sampled_at) ||
+      liveStatus.sampled_at <= 0 ||
+      liveStatus.sampled_at - serverNowMs > futureSkewMs ||
+      serverNowMs - liveStatus.sampled_at > staleThresholdMs)
+  ) {
+    return false;
+  }
+  if (
+    liveStatus.sample_age_ms !== undefined &&
+    liveStatus.sample_age_ms !== null &&
+    (!Number.isFinite(liveStatus.sample_age_ms) ||
+      liveStatus.sample_age_ms < 0 ||
+      liveStatus.sample_age_ms > staleThresholdMs)
+  ) {
+    return false;
+  }
+  if (liveStatus.sampled_at === null && liveStatus.timestamp <= 0) {
+    return false;
+  }
+  // Check synchronized Unix epoch timestamp conservatively if it looks like real epoch time (>= year 2001)
+  if (liveStatus.timestamp >= 1_000_000_000) {
+    const tsMs = normalizeUnixTimestampMs(liveStatus.timestamp);
+    if (tsMs - serverNowMs > futureSkewMs || serverNowMs - tsMs > Math.max(staleThresholdMs, 60000)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function isValidCalibrationReading(liveStatus: LiveStatusData | null): boolean {
@@ -162,7 +217,7 @@ export function tryCollectCalibrationSample(
 
   // Strict current-session validation when sessionContext is provided
   if (sessionContext) {
-    const staleThresholdMs = sessionContext.staleThresholdMs ?? 60000;
+    const staleThresholdMs = sessionContext.staleThresholdMs ?? 20000;
     const futureSkewMs = sessionContext.futureSkewMs ?? 15000;
 
     if (!liveStatus.session_id || liveStatus.session_id !== sessionContext.activeSessionId) {
@@ -224,12 +279,26 @@ export function tryCollectCalibrationSample(
       };
     }
 
-    // Freshness check on /live_status timestamp too if present
-    if (liveStatus.timestamp > 0) {
+    if (
+      liveStatus.sample_age_ms !== undefined &&
+      liveStatus.sample_age_ms !== null &&
+      (!Number.isFinite(liveStatus.sample_age_ms) ||
+        liveStatus.sample_age_ms < 0 ||
+        liveStatus.sample_age_ms > staleThresholdMs)
+    ) {
+      return {
+        next: collector,
+        outcome: 'ignored_stale_or_wrong_session',
+        averageOhms: null,
+      };
+    }
+
+    // Freshness check on synchronized /live_status timestamp when epoch-sized
+    if (liveStatus.timestamp >= 1_000_000_000) {
       const tsMs = normalizeUnixTimestampMs(liveStatus.timestamp);
       if (
         tsMs - sessionContext.serverNowMs > futureSkewMs ||
-        sessionContext.serverNowMs - tsMs > staleThresholdMs
+        sessionContext.serverNowMs - tsMs > Math.max(staleThresholdMs, 60000)
       ) {
         return {
           next: collector,
@@ -331,6 +400,13 @@ export function parseLiveStatus(raw: unknown): LiveStatusData | null {
       : Number(obj.sampled_at);
   const sampledAt = Number.isFinite(rawSampledAt) && rawSampledAt > 0 ? rawSampledAt : null;
 
+  const rawSampleAge =
+    obj.sample_age_ms === null || obj.sample_age_ms === undefined || obj.sample_age_ms === ''
+      ? NaN
+      : Number(obj.sample_age_ms);
+  const sampleAgeMs =
+    Number.isFinite(rawSampleAge) && rawSampleAge >= 0 ? rawSampleAge : null;
+
   const parsedBaseline = parseBaselineOhms(obj.baseline_ohms);
   // Never report 0 or invalid resistance as a valid reading when probe is disconnected
   const parsedResistance =
@@ -356,6 +432,7 @@ export function parseLiveStatus(raw: unknown): LiveStatusData | null {
     session_id: sessionId,
     sample_seq: sampleSeq,
     sampled_at: sampledAt,
+    sample_age_ms: sampleAgeMs,
   };
 }
 
@@ -424,7 +501,7 @@ export function applyBaselineToLogs(
 }
 
 export function getValidHistoricalLogs(logs: EnclosureLog[]): EnclosureLog[] {
-  return logs.filter((entry) => isValidResistanceReading(entry.resistance_ohms));
+  return logs.filter((entry) => isLogProbeValid(entry));
 }
 
 export interface FormattedTimestamp {
@@ -541,24 +618,54 @@ export function parseEnclosureSnapshot(
     }
 
     const rawTrigger = item.trigger;
-    const motion = Boolean(item.motion);
+    const rawSource =
+      typeof item.capture_source === 'string' ? item.capture_source.trim() : '';
+    const captureSource: LogCaptureSource | null =
+      rawSource === 'Manual' || rawSource === 'Scheduled' || rawSource === 'Motion'
+        ? rawSource
+        : null;
+    const motion = Boolean(item.motion) || captureSource === 'Motion';
     const trigger: CaptureTrigger =
       rawTrigger === 'manual' ||
       rawTrigger === 'probe_sweep' ||
       rawTrigger === 'motion' ||
       rawTrigger === 'scheduled'
         ? rawTrigger
-        : motion
-          ? 'motion'
-          : 'scheduled';
+        : captureSource === 'Manual'
+          ? 'manual'
+          : captureSource === 'Motion' || motion
+            ? 'motion'
+            : 'scheduled';
+
+    const probeConnected =
+      item.probe_connected === undefined ? undefined : Boolean(item.probe_connected);
+    const validResistance =
+      probeConnected !== false && Number.isFinite(resistance) && resistance > 0
+        ? resistance
+        : 0;
+    const validDrift =
+      validResistance > 0 && Number.isFinite(drift) ? Math.max(0, drift) : 0;
+
+    const sessionId =
+      typeof item.session_id === 'string' && item.session_id.trim().length > 0
+        ? item.session_id.trim()
+        : null;
+    const captureId =
+      typeof item.capture_id === 'string' && item.capture_id.trim().length > 0
+        ? item.capture_id.trim()
+        : null;
 
     entries.push({
       id,
       timestamp,
       motion,
       trigger,
-      resistance_ohms: Number.isFinite(resistance) && resistance > 0 ? resistance : 0,
-      corrosion_drift_pct: Number.isFinite(drift) ? Math.max(0, drift) : 0,
+      resistance_ohms: validResistance,
+      corrosion_drift_pct: validDrift,
+      ...(probeConnected !== undefined ? { probe_connected: probeConnected } : {}),
+      ...(sessionId ? { session_id: sessionId } : {}),
+      ...(captureId ? { capture_id: captureId } : {}),
+      ...(captureSource ? { capture_source: captureSource } : {}),
       image: typeof item.image === 'string' ? item.image : '',
     });
   }
@@ -618,13 +725,24 @@ export function filterEnclosureLogs(
 export function findManualCaptureMatch(
   logs: EnclosureLog[],
   baselineIds: ReadonlySet<string>,
-  startedAtSec = 0
+  startedAtSec = 0,
+  options?: {
+    activeSessionId?: string | null;
+    expectedCaptureId?: string | null;
+  }
 ): EnclosureLog | null {
   const candidates = logs.filter((entry) => {
     if (baselineIds.has(entry.id)) {
       return false;
     }
     if (entry.trigger === 'probe_sweep') {
+      return false;
+    }
+    if (
+      options?.activeSessionId &&
+      entry.session_id &&
+      entry.session_id !== options.activeSessionId
+    ) {
       return false;
     }
     if (startedAtSec > 0) {
@@ -641,8 +759,25 @@ export function findManualCaptureMatch(
     return null;
   }
 
-  // Prefer non-motion capture with image, then any non-motion entry, then any new entry with image
+  if (options?.expectedCaptureId) {
+    const exactIdMatch = candidates.find(
+      (entry) => entry.capture_id === options.expectedCaptureId
+    );
+    if (exactIdMatch) {
+      return exactIdMatch;
+    }
+  }
+
+  // Prefer explicit Manual capture_source/trigger first, then non-motion capture with image, then non-motion, then any new image entry
   return (
+    candidates.find(
+      (entry) =>
+        (entry.capture_source === 'Manual' || entry.trigger === 'manual') &&
+        Boolean(formatImageSrc(entry.image))
+    ) ??
+    candidates.find(
+      (entry) => entry.capture_source === 'Manual' || entry.trigger === 'manual'
+    ) ??
     candidates.find((entry) => !entry.motion && Boolean(formatImageSrc(entry.image))) ??
     candidates.find((entry) => !entry.motion) ??
     candidates.find((entry) => Boolean(formatImageSrc(entry.image))) ??

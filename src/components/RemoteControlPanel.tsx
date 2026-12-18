@@ -285,7 +285,8 @@ export function RemoteControlPanel({
               <span>Probe Sweep</span>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              {capabilities.probeSweepDisableReason ?? 'Sample INA219 ER resistance now'}
+              {capabilities.probeSweepDisableReason ??
+                'Sample INA219 copper corrosion sensor now (also retries startup check)'}
             </p>
           </div>
 
