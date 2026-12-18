@@ -9,6 +9,7 @@ import {
   set,
   update,
   push,
+  serverTimestamp,
 } from 'firebase/database';
 
 const env = import.meta.env ?? {};
@@ -68,4 +69,5 @@ export {
   set,
   update,
   push,
+  serverTimestamp,
 };

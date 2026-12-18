@@ -23,6 +23,8 @@ import {
   getLogTrigger,
   findManualCaptureMatch,
   buildCommandLogPayload,
+  isLogProbeValid,
+  isLiveStatusFresh,
 } from './telemetry';
 
 test('getCorrosionStatus classifies Normal (<2%), Early-to-Moderate Corrosion (2%-5%), and Critical (>5%) RRL thresholds', () => {
@@ -205,6 +207,7 @@ test('parseLiveStatus parses /live_status fields and enforces null resistance wh
     session_id: 'sess-1',
     sample_seq: 12,
     sampled_at: 1733184000500,
+    sample_age_ms: null,
   });
 
   const disconnected = parseLiveStatus({
@@ -730,6 +733,84 @@ test('tryCollectCalibrationSample enforces current-session sample_seq, freshness
   assert.equal(step.next.samples.length, 5);
   assert.equal(step.averageOhms, 3.5);
 });
+
+test('optimized-1.1 telemetry: sample_age_ms freshness, unchanged resistance seq collection, probe_connected: false log entries, and Manual capture_id matching', () => {
+  const nowMs = 1796270000000;
+  // Stale sample_age_ms rejected
+  assert.equal(
+    isLiveStatusFresh(
+      {
+        resistance_ohms: 3.5,
+        baseline_ohms: null,
+        corrosion_drift_pct: null,
+        probe_connected: true,
+        motion: false,
+        device_online: true,
+        timestamp: Math.floor(nowMs / 1000),
+        session_id: 's-1',
+        sample_seq: 2,
+        sampled_at: nowMs - 1000,
+        sample_age_ms: 25000,
+      },
+      's-1',
+      nowMs
+    ),
+    false
+  );
+
+  // Five distinct sample_seq with identical resistance value still collect cleanly
+  let collector = createCalibrationCollector(0, 's-1', nowMs - 1000);
+  for (let seq = 1; seq <= 5; seq++) {
+    const res = tryCollectCalibrationSample(
+      collector,
+      {
+        resistance_ohms: 3.5,
+        baseline_ohms: null,
+        corrosion_drift_pct: null,
+        probe_connected: true,
+        motion: false,
+        device_online: true,
+        timestamp: Math.floor(nowMs / 1000) + seq,
+        session_id: 's-1',
+        sample_seq: seq,
+        sampled_at: nowMs + seq * 1000,
+        sample_age_ms: 200,
+      },
+      5,
+      { activeSessionId: 's-1', serverNowMs: nowMs + seq * 1000 + 200 }
+    );
+    collector = res.next;
+    if (seq === 5) {
+      assert.equal(res.outcome, 'completed');
+      assert.equal(res.averageOhms, 3.5);
+    }
+  }
+
+  // probe_connected === false in /enclosure_logs yields unavailable probe & excludes from chart history
+  const parsedLogs = parseEnclosureSnapshot({
+    'log-bad': {
+      timestamp: Math.floor(nowMs / 1000) + 10,
+      probe_connected: false,
+      resistance_ohms: 3.5,
+      corrosion_drift_pct: 1.0,
+      capture_source: 'Manual',
+      capture_id: 'cap-m1',
+      session_id: 's-1',
+      image: '/9j/manualimg',
+    },
+  });
+  assert.equal(parsedLogs.length, 1);
+  assert.equal(isLogProbeValid(parsedLogs[0]), false);
+  assert.equal(getValidHistoricalLogs(parsedLogs).length, 0);
+  assert.equal(parsedLogs[0].trigger, 'manual');
+
+  const matched = findManualCaptureMatch(parsedLogs, new Set(), Math.floor(nowMs / 1000), {
+    activeSessionId: 's-1',
+    expectedCaptureId: 'cap-m1',
+  });
+  assert.equal(matched?.id, 'log-bad');
+});
+
 
 
 

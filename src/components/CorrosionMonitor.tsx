@@ -304,9 +304,11 @@ export const CorrosionMonitor = memo(function CorrosionMonitor({
                   data-testid="kpi-resistance"
                   className="text-3xl font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100"
                 >
-                  {!isProbeDisconnected && resistance !== null ? resistance.toFixed(3) : '—'}
+                  {!isProbeDisconnected && resistance !== null ? resistance.toFixed(3) : 'Unavailable'}
                 </span>
-                <span className="text-sm font-mono text-slate-500 dark:text-slate-400">Ω</span>
+                {!isProbeDisconnected && resistance !== null && (
+                  <span className="text-sm font-mono text-slate-500 dark:text-slate-400">Ω</span>
+                )}
               </div>
             </div>
             {isCalibrationActive ? (
@@ -352,7 +354,7 @@ export const CorrosionMonitor = memo(function CorrosionMonitor({
                   <p className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                     <span>
-                      Startup probe check failed — calibration requires 5 fresh valid current-session readings.
+                      Startup corrosion sensor check did not pass — live Probe Sweep or 5 fresh valid current-session readings required.
                     </span>
                   </p>
                 )}

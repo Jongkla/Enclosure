@@ -18,7 +18,7 @@ import {
   formatImageSrc,
   buildTelemetryCsv,
   normalizeUnixTimestampMs,
-  isValidResistanceReading,
+  isLogProbeValid,
 } from '../utils/telemetry';
 
 interface TelemetryLogTableProps {
@@ -194,7 +194,7 @@ export const TelemetryLogTable = memo(function TelemetryLogTable({
               {filteredLogs.map((log) => {
                 const time = formatTimestamp(log.timestamp);
                 const trigger = getLogTrigger(log);
-                const validResistance = isValidResistanceReading(log.resistance_ohms);
+                const validResistance = isLogProbeValid(log);
                 const driftStatus = validResistance
                   ? getCorrosionStatus(log.corrosion_drift_pct)
                   : null;
@@ -245,7 +245,7 @@ export const TelemetryLogTable = memo(function TelemetryLogTable({
                       {validResistance ? (
                         `${log.resistance_ohms.toFixed(3)} Ω`
                       ) : (
-                        <span className="text-rose-600 dark:text-rose-400">Open / Invalid</span>
+                        <span className="text-rose-600 dark:text-rose-400">Unavailable</span>
                       )}
                     </td>
                     <td className="py-3 px-4 text-right font-mono tabular-nums text-xs whitespace-nowrap">
