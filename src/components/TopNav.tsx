@@ -1,4 +1,4 @@
-import { Sun, Moon, Terminal, LayoutDashboard } from 'lucide-react';
+import { Sun, Moon, Terminal, LayoutDashboard, ShieldCheck } from 'lucide-react';
 import { type ConnectionStatus, formatTimestamp } from '../utils/telemetry';
 import {
   type ConnectivityIndicatorStatus,
@@ -6,7 +6,7 @@ import {
   formatEpochMs,
 } from '../utils/diagnostics';
 
-export type AppTab = 'dashboard' | 'serial';
+export type AppTab = 'dashboard' | 'diagnostics' | 'serial';
 
 interface TopNavProps {
   activeTab?: AppTab;
@@ -161,7 +161,7 @@ export function TopNav({
           <div
             role="tablist"
             aria-label="Primary views"
-            className="order-3 sm:order-2 w-full sm:w-auto sm:mr-auto grid grid-cols-2 sm:inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 shrink-0"
+            className="order-3 sm:order-2 w-full sm:w-auto sm:mr-auto grid grid-cols-3 sm:inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 shrink-0"
           >
             <button
               type="button"
@@ -169,14 +169,29 @@ export function TopNav({
               aria-selected={activeTab === 'dashboard'}
               data-testid="tab-dashboard-btn"
               onClick={() => onTabChange('dashboard')}
-              className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 sm:py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`inline-flex items-center justify-center gap-1.5 px-2 sm:px-2.5 py-1.5 sm:py-1 rounded-md text-[11px] sm:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'dashboard'
                   ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
-              <LayoutDashboard className="w-3.5 h-3.5" aria-hidden="true" />
+              <LayoutDashboard className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span>Dashboard</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'diagnostics'}
+              data-testid="tab-diagnostics-btn"
+              onClick={() => onTabChange('diagnostics')}
+              className={`inline-flex items-center justify-center gap-1.5 px-2 sm:px-2.5 py-1.5 sm:py-1 rounded-md text-[11px] sm:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'diagnostics'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Diagnostics</span>
             </button>
             <button
               type="button"
@@ -184,14 +199,15 @@ export function TopNav({
               aria-selected={activeTab === 'serial'}
               data-testid="tab-serial-monitor-btn"
               onClick={() => onTabChange('serial')}
-              className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 sm:py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`inline-flex items-center justify-center gap-1.5 px-2 sm:px-2.5 py-1.5 sm:py-1 rounded-md text-[11px] sm:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'serial'
                   ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
-              <Terminal className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Serial Monitor</span>
+              <Terminal className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="sm:hidden">Serial</span>
+              <span className="hidden sm:inline">Serial Monitor</span>
             </button>
           </div>
         )}
@@ -202,16 +218,16 @@ export function TopNav({
             className="hidden xl:flex order-3 xl:mr-auto items-center gap-5 text-sm font-medium text-slate-600 dark:text-slate-400"
           >
             <a
-              href="#diagnostics-section"
-              className="hover:text-slate-900 dark:hover:text-slate-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
-            >
-              Diagnostics
-            </a>
-            <a
               href="#capture-section"
               className="hover:text-slate-900 dark:hover:text-slate-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
               Capture
+            </a>
+            <a
+              href="#radar-section"
+              className="hover:text-slate-900 dark:hover:text-slate-100 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              Radar
             </a>
             <a
               href="#corrosion-section"

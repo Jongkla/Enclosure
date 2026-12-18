@@ -85,11 +85,10 @@ export const TelemetryLogTable = memo(function TelemetryLogTable({
             id="telemetry-heading"
             className="text-base font-semibold text-slate-900 dark:text-slate-100"
           >
-            Motion Intrusion &amp; Telemetry Log
+            Telemetry Log
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Latest {logs.length} synchronized entries from /enclosure_logs (newest first)
-            {isHistoricalStale && logs.length > 0 ? ' · Historical / Stale view' : ''}
+            Latest {logs.length} entries from /enclosure_logs
           </p>
         </div>
 
@@ -177,7 +176,7 @@ export const TelemetryLogTable = memo(function TelemetryLogTable({
                   Timestamp
                 </th>
                 <th scope="col" className="py-3 px-4">
-                  Motion Trigger (RCWL-0516)
+                  Event / Trigger
                 </th>
                 <th scope="col" className="py-3 px-4 text-right">
                   Resistance (Ω)

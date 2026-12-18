@@ -36,14 +36,20 @@ import {
   buildCommandLogPayload,
 } from './utils/telemetry';
 import { useDeviceDiagnostics } from './hooks/useDeviceDiagnostics';
+import {
+  type DiagnosticLogEntry,
+  appendDiagnosticLogEntries,
+  extractDiagnosticEvents,
+} from './utils/diagnosticLogs';
 import { TopNav, type AppTab } from './components/TopNav';
-import { SystemDiagnosticsCard } from './components/SystemDiagnosticsCard';
 import { LatestCaptureCard } from './components/LatestCaptureCard';
-import { CorrosionMonitor, type CalibrationNotice } from './components/CorrosionMonitor';
+import { RadarMonitorCard } from './components/RadarMonitorCard';
+import { CorrosionMonitor, CorrosionExpandedPanel, type CalibrationNotice } from './components/CorrosionMonitor';
 import { RemoteControlPanel, type CommandFeedback } from './components/RemoteControlPanel';
 import { TelemetryLogTable } from './components/TelemetryLogTable';
 import { CapturePreviewModal } from './components/CapturePreviewModal';
 import { SerialMonitorTab } from './components/SerialMonitorTab';
+import { DiagnosticsTab } from './components/DiagnosticsTab';
 
 const COMMAND_LABELS: Record<RemoteCommandKey, string> = {
   capture_now: 'Manual Capture',
@@ -101,6 +107,8 @@ export default function App() {
   const [probeSweepIds, setProbeSweepIds] = useState<string[]>(() =>
     loadStoredIds(PROBE_SWEEP_STORAGE_KEY)
   );
+  const [diagnosticLogs, setDiagnosticLogs] = useState<DiagnosticLogEntry[]>([]);
+  const activeDiagnosticFingerprintsRef = useRef<Set<string>>(new Set());
 
   const prevControlRef = useRef<DeviceControlState>({ ...DEFAULT_DEVICE_CONTROL });
   const pendingSinceRef = useRef<Partial<Record<RemoteCommandKey, number>>>({});
@@ -246,6 +254,80 @@ export default function App() {
 
   const diagnosticHealthRef = useRef(diagnosticHealth);
   diagnosticHealthRef.current = diagnosticHealth;
+  const hasFirebaseConnectedRef = useRef(false);
+
+  useEffect(() => {
+    if (!isFirebaseConfigured) {
+      return;
+    }
+
+    if (capabilities.firebaseConnected) {
+      hasFirebaseConnectedRef.current = true;
+    }
+
+    const candidates = extractDiagnosticEvents({
+      health: diagnosticHealth,
+      freshness: diagnosticFreshness,
+      capabilities,
+      cameraDecodeStatus: diagnostics.cameraDecodeStatus,
+      cameraDecodeError: diagnostics.cameraDecodeError,
+      healthError: diagnostics.healthError,
+      captureError: diagnostics.captureError,
+      liveStatus,
+    }).filter((event) => {
+      if (event.component === 'Firebase Connection' && !hasFirebaseConnectedRef.current) {
+        return false;
+      }
+      return true;
+    });
+
+    if (firebaseError) {
+      candidates.push({
+        component: 'Firebase RTDB',
+        severity: 'error',
+        message: firebaseError,
+        sessionId: diagnosticHealth?.session_id ?? null,
+        bootId: diagnosticHealth?.boot_id ?? null,
+      });
+    }
+
+    if (commandFeedback && (commandFeedback.type === 'error' || commandFeedback.type === 'timeout')) {
+      candidates.push({
+        component: 'Hardware Controls',
+        severity: 'error',
+        message: commandFeedback.message,
+        sessionId: diagnosticHealth?.session_id ?? null,
+        bootId: diagnosticHealth?.boot_id ?? null,
+      });
+    }
+
+    setDiagnosticLogs((prev) => {
+      const { entries, nextActiveFingerprints } = appendDiagnosticLogEntries(
+        prev,
+        candidates,
+        activeDiagnosticFingerprintsRef.current,
+        Date.now()
+      );
+      activeDiagnosticFingerprintsRef.current = nextActiveFingerprints;
+      return entries;
+    });
+  }, [
+    diagnosticHealth,
+    diagnosticFreshness,
+    capabilities,
+    diagnostics.cameraDecodeStatus,
+    diagnostics.cameraDecodeError,
+    diagnostics.healthError,
+    diagnostics.captureError,
+    liveStatus,
+    firebaseError,
+    commandFeedback,
+  ]);
+
+  const handleClearDiagnosticLogs = useCallback(() => {
+    activeDiagnosticFingerprintsRef.current = new Set();
+    setDiagnosticLogs([]);
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -1190,15 +1272,15 @@ export default function App() {
         onToggleTheme={() => setIsDark((prev) => !prev)}
       />
 
-      <main className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
-        <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
-          <div className="max-w-3xl">
-            <p className="text-xs font-medium text-sky-600 dark:text-sky-400">
-              Industrial Enclosure Telemetry Console
-            </p>
-            <h1 className="mt-1 text-2xl sm:text-3xl font-bold text-slate-900 dark:text-slate-100 text-balance leading-snug">
-              Image-Based Pest Detection and Degradation Monitoring for Industrial Enclosures
+      <main className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
+          <div>
+            <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100 leading-tight">
+              EnclosureGuard Console
             </h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Pest Detection &amp; Copper ER Corrosion Monitoring
+            </p>
           </div>
 
           {!isFirebaseConfigured && activeTab === 'dashboard' && (
@@ -1251,7 +1333,23 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'serial' ? (
+        {activeTab === 'diagnostics' ? (
+          <DiagnosticsTab
+            isFirebaseConfigured={isFirebaseConfigured}
+            health={diagnosticHealth}
+            decodedImage={diagnostics.decodedImage}
+            cameraDecodeStatus={diagnostics.cameraDecodeStatus}
+            cameraDecodeError={diagnostics.cameraDecodeError}
+            freshness={diagnosticFreshness}
+            progress={diagnostics.progress}
+            handshake={diagnostics.handshake}
+            capabilities={capabilities}
+            healthError={diagnostics.healthError}
+            captureError={diagnostics.captureError}
+            diagnosticLogs={diagnosticLogs}
+            onClearDiagnosticLogs={handleClearDiagnosticLogs}
+          />
+        ) : activeTab === 'serial' ? (
           <SerialMonitorTab
             health={diagnosticHealth}
             liveStatus={liveStatus}
@@ -1268,71 +1366,59 @@ export default function App() {
           />
         ) : (
           <>
-            <SystemDiagnosticsCard
-              isFirebaseConfigured={isFirebaseConfigured}
-              health={diagnosticHealth}
-              decodedImage={diagnostics.decodedImage}
-              cameraDecodeStatus={diagnostics.cameraDecodeStatus}
-              cameraDecodeError={diagnostics.cameraDecodeError}
-              freshness={diagnosticFreshness}
-              progress={diagnostics.progress}
-              handshake={diagnostics.handshake}
-              capabilities={capabilities}
-              healthError={diagnostics.healthError}
-              captureError={diagnostics.captureError}
-            />
-
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-              <div className="lg:col-span-5 flex flex-col">
+            <div className="grid grid-cols-1 lg:grid-cols-[412px_minmax(0,1fr)] gap-5 lg:items-stretch">
+              <div>
                 <LatestCaptureCard
                   latestLog={latestVisualLog}
                   isHistoricalStale={capabilities.isHistoricalStale}
                   onExpandImage={handleExpandLog}
                 />
               </div>
-              <div className="lg:col-span-7 flex flex-col">
+              <div className="flex flex-col gap-5">
                 <CorrosionMonitor
-                  logs={logs}
                   latestLog={latestLog}
                   liveStatus={liveStatus}
                   onLiveStatusUpdate={handleLiveStatusUpdate}
                   onFirebaseError={handleCorrosionFirebaseError}
                   baselineOhms={baselineOhms}
-                  calibrationStatus={calibrationStatus}
-                  calibrationProgress={calibrationProgress}
-                  calibrationMessage={calibrationMessage}
-                  calibrationNotice={calibrationNotice}
-                  canCalibrate={capabilities.canCalibrate}
-                  calibrationDisableReason={capabilities.calibrationDisableReason}
-                  probeStartupFailed={capabilities.probeStartupFailed}
-                  isHistoricalStale={capabilities.isHistoricalStale}
-                  onStartCalibration={handleStartCalibration}
-                  onCancelCalibration={handleCancelCalibration}
-                  connectionStatus={connectionStatus}
-                  isDark={isDark}
+                />
+                <RadarMonitorCard
+                  health={diagnosticHealth}
+                  liveStatus={liveStatus}
+                  freshness={diagnosticFreshness}
+                  isFirebaseConfigured={isFirebaseConfigured}
+                />
+                <RemoteControlPanel
+                  control={deviceControl}
+                  capabilities={capabilities}
+                  isUpdatingFlash={isUpdatingFlash}
+                  timedOutCommand={timedOutCommand}
+                  commandFeedback={commandFeedback}
+                  previewLog={feedbackPreviewLog}
+                  onToggleFlash={handleToggleFlash}
+                  onCaptureNow={handleCaptureNow}
+                  onReadSensorNow={handleReadSensorNow}
+                  onPreviewCapture={handleExpandLog}
+                  onResetStuckCommand={handleResetStuckCommand}
                 />
               </div>
             </div>
 
-            <RemoteControlPanel
-              control={deviceControl}
-              connectionStatus={connectionStatus}
-              capabilities={capabilities}
-              isUpdatingFlash={isUpdatingFlash}
-              isProbeDisconnected={liveStatus !== null && !liveStatus.probe_connected}
-              timedOutCommand={timedOutCommand}
-              commandFeedback={commandFeedback}
-              previewLog={feedbackPreviewLog}
+            <CorrosionExpandedPanel
+              logs={logs}
+              latestLog={latestLog}
+              liveStatus={liveStatus}
+              baselineOhms={baselineOhms}
               calibrationStatus={calibrationStatus}
               calibrationProgress={calibrationProgress}
+              calibrationMessage={calibrationMessage}
               calibrationNotice={calibrationNotice}
-              onToggleFlash={handleToggleFlash}
-              onCaptureNow={handleCaptureNow}
-              onReadSensorNow={handleReadSensorNow}
-              onCalibrateBaseline={handleStartCalibration}
+              canCalibrate={capabilities.canCalibrate}
+              calibrationDisableReason={capabilities.calibrationDisableReason}
+              probeStartupFailed={capabilities.probeStartupFailed}
+              onStartCalibration={handleStartCalibration}
               onCancelCalibration={handleCancelCalibration}
-              onPreviewCapture={handleExpandLog}
-              onResetStuckCommand={handleResetStuckCommand}
+              isDark={isDark}
             />
 
             <TelemetryLogTable
