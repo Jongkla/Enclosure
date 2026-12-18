@@ -20,6 +20,7 @@ import {
   normalizeUnixTimestampMs,
   isLogProbeValid,
 } from '../utils/telemetry';
+import { formatPresetLabel, formatStabilizationSeconds } from '../utils/cameraTuning';
 
 interface TelemetryLogTableProps {
   logs: EnclosureLog[];
@@ -169,7 +170,7 @@ export const TelemetryLogTable = memo(function TelemetryLogTable({
 
       <div className="max-h-[440px] overflow-auto">
         {filteredLogs.length > 0 ? (
-          <table className="w-full text-left border-collapse min-w-[680px]">
+          <table className="w-full text-left border-collapse min-w-[820px]">
             <thead className="sticky top-0 z-10 bg-slate-50 dark:bg-[#0F1623] border-b border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-500 dark:text-slate-400">
               <tr>
                 <th scope="col" className="py-3 px-5">
@@ -183,6 +184,9 @@ export const TelemetryLogTable = memo(function TelemetryLogTable({
                 </th>
                 <th scope="col" className="py-3 px-4 text-right">
                   Corrosion Drift (%)
+                </th>
+                <th scope="col" className="py-3 px-4">
+                  Camera Profile
                 </th>
                 <th scope="col" className="py-3 px-5 text-right">
                   Capture
@@ -267,6 +271,30 @@ export const TelemetryLogTable = memo(function TelemetryLogTable({
                         </>
                       ) : (
                         <span className="text-slate-400 dark:text-slate-500">—</span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 text-xs whitespace-nowrap">
+                      {log.camera_settings ? (
+                        <div className="font-mono tabular-nums space-y-0.5">
+                          <div className="text-slate-800 dark:text-slate-200 font-medium">
+                            {formatPresetLabel(log.camera_settings.preset)} ·{' '}
+                            {log.camera_settings.grayscale ? 'Gray' : 'Color'} ·{' '}
+                            {log.camera_settings.auto_exposure
+                              ? `AE ${log.camera_settings.ae_level >= 0 ? `+${log.camera_settings.ae_level}` : log.camera_settings.ae_level}`
+                              : `Exp ${log.camera_settings.manual_exposure}`}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {log.camera_settings.auto_gain
+                              ? `<=${log.camera_settings.gain_ceiling}x`
+                              : `Gain ${log.camera_settings.manual_gain}`}{' '}
+                            · {formatStabilizationSeconds(log.camera_settings.stabilization_ms)}
+                            {log.width && log.height ? ` · ${log.width}×${log.height}` : ''}
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="text-slate-400 dark:text-slate-500">
+                          {hasImage ? 'Settings not recorded' : '—'}
+                        </span>
                       )}
                     </td>
                     <td className="py-3 px-5 text-right whitespace-nowrap">

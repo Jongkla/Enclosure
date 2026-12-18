@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/telemetry.test.ts src/utils/diagnostics.test.ts src/utils/serialMonitor.test.ts src/utils/diagnosticLogs.test.ts"
+    "test": "tsx --test src/utils/telemetry.test.ts src/utils/diagnostics.test.ts src/utils/serialMonitor.test.ts src/utils/diagnosticLogs.test.ts src/utils/cameraTuning.test.ts"
   },
   "engines": {
     "node": ">=20"

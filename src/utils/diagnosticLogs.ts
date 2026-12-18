@@ -168,6 +168,31 @@ export function extractDiagnosticEvents(params: {
         bootId,
       });
     }
+    if (health.supportsCameraTuning && health.camera_config) {
+      if (!health.camera_config.sensor_applied) {
+        events.push({
+          component: 'Camera Tuning',
+          severity: 'warning',
+          message:
+            'Camera profile not verified on sensor (camera may be using driver defaults)',
+          sessionId,
+          bootId,
+        });
+      } else if (
+        health.camera_config.request_status === 'rejected' ||
+        health.camera_config.request_status === 'failed'
+      ) {
+        events.push({
+          component: 'Camera Tuning',
+          severity: health.camera_config.request_status === 'failed' ? 'error' : 'warning',
+          message:
+            health.camera_config.message ||
+            `Camera configuration request ${health.camera_config.request_status}`,
+          sessionId,
+          bootId,
+        });
+      }
+    }
 
     if (health.corrosion_sensor === 'fail') {
       events.push({

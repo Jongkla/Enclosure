@@ -22,6 +22,8 @@ function makeHealth(overrides: Partial<DeviceHealthData> = {}): DeviceHealthData
     firmware_version: EXPECTED_FIRMWARE_VERSION,
     boot_id: 'boot-100',
     isOptimizedFirmware: true,
+    supportsCameraTuning: false,
+    camera_config: null,
     session_id: 'sess-100',
     state: 'ready',
     duration_ms: 30000,
@@ -379,3 +381,110 @@ test('last_capture_status fail produces separate warning without breaking health
   assert.equal(caps.healthStatus, 'ready');
   assert.ok(caps.warnings.some((w) => w.includes('Last capture failed (Manual #man-9)')));
 });
+
+test('camera-tuning-1.2 firmware passes optimized compatibility and gates Apply & Save / Take Test Capture independently', () => {
+  const nowMs = 1796260000000;
+  const parsed = parseDeviceHealth({
+    firmware_version: 'camera-tuning-1.2',
+    boot_id: 'boot-20',
+    session_id: 'sess-ct-1',
+    state: 'degraded',
+    duration_ms: 30000,
+    elapsed_ms: 30000,
+    started_at: nowMs - 30000,
+    heartbeat_at: nowMs - 1000,
+    camera: 'pass',
+    camera_local: 'pass',
+    camera_upload: 'pass',
+    camera_received: true,
+    camera_capture_id: 'cap-ct-1',
+    corrosion_sensor: 'fail',
+    corrosion_live: 'fail',
+    attempts: 5,
+    probe_samples: 0,
+    website_state: 'connected',
+    website_echo_id: 'probe-uuid-1',
+    website_ack_id: 'probe-uuid-1',
+    website_ack_age_ms: 500,
+    controls_ready: true,
+    camera_config: {
+      schema_version: 1,
+      request_id: '',
+      request_status: 'idle',
+      message: 'Built-in night profile applied',
+      sensor_applied: true,
+      persisted: false,
+      width: 1600,
+      height: 1200,
+      jpeg_quality: 15,
+      xclk_hz: 8000000,
+      settings: {
+        preset: 'night',
+        brightness: 2,
+        contrast: 0,
+        saturation: -2,
+        grayscale: true,
+        auto_exposure: true,
+        aec2: true,
+        ae_level: 2,
+        manual_exposure: 300,
+        auto_gain: true,
+        gain_ceiling: 32,
+        manual_gain: 0,
+        white_balance: false,
+        stabilization_ms: 2000,
+      },
+    },
+  });
+  assert.equal(parsed?.isOptimizedFirmware, true);
+  assert.equal(parsed?.supportsCameraTuning, true);
+
+  // Degraded mode (failed corrosion sensor) MUST still allow Apply & Save & Take Test Capture!
+  const caps = evaluateHardwareCapabilities({
+    isFirebaseConfigured: true,
+    firebaseConnected: true,
+    health: parsed,
+    liveStatus: null,
+    cameraDecodeStatus: 'verified',
+    handshake: makeHandshake({ confirmedSessionId: 'sess-ct-1', confirmedAtServerMs: nowMs - 1000 }),
+    serverNowMs: nowMs,
+    hasPendingManualCapture: false,
+    hasPendingCameraConfig: false,
+    hasUnsavedCameraDraft: false,
+    cameraDraftValid: true,
+  });
+  assert.equal(caps.supportsCameraTuning, true);
+  assert.equal(caps.canApplyCameraConfig, true);
+  assert.equal(caps.canTakeTestCapture, true);
+
+  // Unsaved draft disables Take Test Capture while keeping Apply & Save enabled
+  const capsUnsaved = evaluateHardwareCapabilities({
+    isFirebaseConfigured: true,
+    firebaseConnected: true,
+    health: parsed,
+    liveStatus: null,
+    cameraDecodeStatus: 'verified',
+    handshake: makeHandshake({ confirmedSessionId: 'sess-ct-1', confirmedAtServerMs: nowMs - 1000 }),
+    serverNowMs: nowMs,
+    hasUnsavedCameraDraft: true,
+  });
+  assert.equal(capsUnsaved.canApplyCameraConfig, true);
+  assert.equal(capsUnsaved.canTakeTestCapture, false);
+
+  // Older optimized-1.1 disables camera tuning without breaking general capture
+  const olderCaps = evaluateHardwareCapabilities({
+    isFirebaseConfigured: true,
+    firebaseConnected: true,
+    health: makeHealth({ heartbeat_at: nowMs - 1000 }),
+    liveStatus: makeLive({ sampled_at: nowMs - 1000 }),
+    cameraDecodeStatus: 'verified',
+    handshake: makeHandshake({ confirmedAtServerMs: nowMs - 1000 }),
+    serverNowMs: nowMs,
+  });
+  assert.equal(olderCaps.supportsCameraTuning, false);
+  assert.equal(olderCaps.canApplyCameraConfig, false);
+  assert.equal(olderCaps.canTakeTestCapture, false);
+  assert.equal(olderCaps.canManualCapture, true);
+  assert.match(olderCaps.cameraConfigDisableReason ?? '', /Camera tuning unavailable/);
+});
+

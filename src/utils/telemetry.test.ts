@@ -811,6 +811,62 @@ test('optimized-1.1 telemetry: sample_age_ms freshness, unchanged resistance seq
   assert.equal(matched?.id, 'log-bad');
 });
 
+test('parseEnclosureSnapshot extracts width, height, jpeg_bytes, camera_settings, and camera_settings_applied cleanly and preserves legacy logs', () => {
+  const ts = 1796280000;
+  const parsed = parseEnclosureSnapshot({
+    'legacy-entry': {
+      timestamp: ts,
+      motion: false,
+      resistance_ohms: 3.5,
+      corrosion_drift_pct: 0.2,
+      image: '/9j/legacy',
+    },
+    'tuning-entry': {
+      timestamp: ts + 30,
+      motion: false,
+      capture_source: 'Manual',
+      capture_id: 'cap-t1',
+      session_id: 'sess-t1',
+      resistance_ohms: 3.51,
+      corrosion_drift_pct: 0.3,
+      width: 1600,
+      height: 1200,
+      jpeg_bytes: 51200,
+      camera_settings_applied: true,
+      camera_settings: {
+        preset: 'night',
+        brightness: 2,
+        contrast: 0,
+        saturation: -2,
+        grayscale: true,
+        auto_exposure: true,
+        aec2: true,
+        ae_level: 2,
+        manual_exposure: 300,
+        auto_gain: true,
+        gain_ceiling: 32,
+        manual_gain: 0,
+        white_balance: false,
+        stabilization_ms: 2000,
+      },
+      image: '/9j/tuning',
+    },
+  });
+
+  assert.equal(parsed.length, 2);
+  const tuning = parsed[0];
+  const legacy = parsed[1];
+  assert.equal(tuning.width, 1600);
+  assert.equal(tuning.height, 1200);
+  assert.equal(tuning.jpeg_bytes, 51200);
+  assert.equal(tuning.camera_settings_applied, true);
+  assert.equal(tuning.camera_settings?.gain_ceiling, 32);
+
+  assert.equal(legacy.camera_settings, undefined);
+  assert.equal(legacy.camera_settings_applied, undefined);
+});
+
+
 
 
 

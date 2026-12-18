@@ -1,4 +1,4 @@
-import { Sun, Moon, Terminal, LayoutDashboard, ShieldCheck } from 'lucide-react';
+import { Sun, Moon, Terminal, LayoutDashboard, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 import { type ConnectionStatus, formatTimestamp } from '../utils/telemetry';
 import {
   type ConnectivityIndicatorStatus,
@@ -6,7 +6,7 @@ import {
   formatEpochMs,
 } from '../utils/diagnostics';
 
-export type AppTab = 'dashboard' | 'diagnostics' | 'serial';
+export type AppTab = 'dashboard' | 'camera' | 'diagnostics' | 'serial';
 
 interface TopNavProps {
   activeTab?: AppTab;
@@ -148,7 +148,7 @@ export function TopNav({
 
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-[#0B0F17]/95 backdrop-blur-sm">
-      <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 min-h-14 sm:h-16 py-2 sm:py-0 flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-3 sm:gap-x-5 gap-y-2">
+      <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 min-h-14 sm:h-16 py-2 sm:py-0 flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-3 sm:gap-x-4 gap-y-2">
         <a
           href="#top"
           onClick={() => onTabChange?.('dashboard')}
@@ -161,7 +161,7 @@ export function TopNav({
           <div
             role="tablist"
             aria-label="Primary views"
-            className="order-3 sm:order-2 w-full sm:w-auto sm:mr-auto grid grid-cols-3 sm:inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 shrink-0"
+            className="order-3 sm:order-2 w-full sm:w-auto sm:mr-auto grid grid-cols-2 sm:inline-flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 shrink-0"
           >
             <button
               type="button"
@@ -177,6 +177,22 @@ export function TopNav({
             >
               <LayoutDashboard className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span>Dashboard</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'camera'}
+              data-testid="tab-camera-config-btn"
+              onClick={() => onTabChange('camera')}
+              className={`inline-flex items-center justify-center gap-1.5 px-2 sm:px-2.5 py-1.5 sm:py-1 rounded-md text-[11px] sm:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'camera'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="sm:hidden">Camera Config</span>
+              <span className="hidden sm:inline">Camera Configuration</span>
             </button>
             <button
               type="button"
@@ -215,7 +231,7 @@ export function TopNav({
         {activeTab === 'dashboard' && (
           <nav
             aria-label="Dashboard sections"
-            className="hidden xl:flex order-3 xl:mr-auto items-center gap-5 text-sm font-medium text-slate-600 dark:text-slate-400"
+            className="hidden 2xl:flex order-3 2xl:mr-auto items-center gap-5 text-sm font-medium text-slate-600 dark:text-slate-400"
           >
             <a
               href="#capture-section"

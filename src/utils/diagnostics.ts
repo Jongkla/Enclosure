@@ -5,6 +5,13 @@ import {
   type LiveStatusData,
 } from './telemetry';
 import { parseSerialTail, type SerialTailSnapshot } from './serialMonitor';
+import {
+  CAMERA_TUNING_FIRMWARE_VERSION,
+  parseDeviceCameraConfigStatus,
+  parseStrictCameraSettings,
+  type CameraSettings,
+  type DeviceCameraConfigStatus,
+} from './cameraTuning';
 
 export type DeviceHealthState = 'checking' | 'ready' | 'degraded';
 export type HardwareCheckState = 'pending' | 'pass' | 'fail';
@@ -30,6 +37,10 @@ export type OverallDiagnosticStatus =
   | 'fault';
 
 export const EXPECTED_FIRMWARE_VERSION = 'optimized-1.1';
+export const SUPPORTED_FIRMWARE_VERSIONS = [
+  EXPECTED_FIRMWARE_VERSION,
+  CAMERA_TUNING_FIRMWARE_VERSION,
+] as const;
 export const HEARTBEAT_FRESH_MS = 20000;
 export const HEARTBEAT_DELAYED_MAX_MS = 60000;
 export const DIAGNOSTIC_HEARTBEAT_STALE_MS = HEARTBEAT_DELAYED_MAX_MS;
@@ -44,6 +55,8 @@ export interface DeviceHealthData {
   firmware_version: string | null;
   boot_id: string | null;
   isOptimizedFirmware: boolean;
+  supportsCameraTuning: boolean;
+  camera_config: DeviceCameraConfigStatus | null;
   session_id: string;
   state: DeviceHealthState;
   duration_ms: number;
@@ -94,6 +107,8 @@ export interface DiagnosticCaptureData {
   width: number;
   height: number;
   jpeg_bytes: number;
+  camera_settings?: CameraSettings | null;
+  camera_settings_applied?: boolean | null;
   image: string;
 }
 
@@ -158,6 +173,7 @@ export interface HardwareCapabilities {
   heartbeatFresh: boolean;
   heartbeatDelayed: boolean;
   isOptimizedFirmware: boolean;
+  supportsCameraTuning: boolean;
   diagnosticsComplete: boolean;
   controlsReady: boolean;
   websiteLink: WebsiteLinkStatus;
@@ -166,6 +182,8 @@ export interface HardwareCapabilities {
   canManualCapture: boolean;
   canProbeSweep: boolean;
   canCalibrate: boolean;
+  canApplyCameraConfig: boolean;
+  canTakeTestCapture: boolean;
   probeStartupFailed: boolean;
   cameraVerified: boolean;
   isHistoricalStale: boolean;
@@ -174,6 +192,8 @@ export interface HardwareCapabilities {
   captureDisableReason: string | null;
   probeSweepDisableReason: string | null;
   calibrationDisableReason: string | null;
+  cameraConfigDisableReason: string | null;
+  testCaptureDisableReason: string | null;
 }
 
 function parseNonNegativeNumber(value: unknown, fallback = 0): number {
@@ -285,8 +305,16 @@ export function parseDeviceHealth(raw: unknown): DeviceHealthData | null {
     obj.camera_local !== undefined &&
     obj.website_state !== undefined &&
     obj.controls_ready !== undefined;
-  const isOptimizedFirmware =
-    firmwareVersion === EXPECTED_FIRMWARE_VERSION && hasOptimizedFields;
+  const isKnownFirmwareVersion =
+    firmwareVersion === EXPECTED_FIRMWARE_VERSION ||
+    firmwareVersion === CAMERA_TUNING_FIRMWARE_VERSION;
+  const isOptimizedFirmware = isKnownFirmwareVersion && hasOptimizedFields;
+  const parsedCameraConfig = parseDeviceCameraConfigStatus(obj.camera_config);
+  const supportsCameraTuning =
+    isOptimizedFirmware &&
+    firmwareVersion === CAMERA_TUNING_FIRMWARE_VERSION &&
+    parsedCameraConfig !== null &&
+    parsedCameraConfig.schema_version === 1;
 
   const rawState = obj.state;
   const state: DeviceHealthState =
@@ -331,6 +359,8 @@ export function parseDeviceHealth(raw: unknown): DeviceHealthData | null {
     firmware_version: firmwareVersion,
     boot_id: parseNullableString(obj.boot_id),
     isOptimizedFirmware,
+    supportsCameraTuning,
+    camera_config: parsedCameraConfig,
     session_id: sessionId,
     state,
     duration_ms: resolvedDurationMs,
@@ -390,6 +420,11 @@ export function parseDiagnosticCapture(raw: unknown): DiagnosticCaptureData | nu
     return null;
   }
 
+  const parsedCapSettings =
+    obj.camera_settings !== undefined ? parseStrictCameraSettings(obj.camera_settings) : undefined;
+  const parsedCapApplied =
+    typeof obj.camera_settings_applied === 'boolean' ? obj.camera_settings_applied : undefined;
+
   return {
     session_id: sessionId,
     capture_id: parseNullableString(obj.capture_id),
@@ -397,6 +432,8 @@ export function parseDiagnosticCapture(raw: unknown): DiagnosticCaptureData | nu
     width: Math.floor(parseNonNegativeNumber(obj.width, 0)),
     height: Math.floor(parseNonNegativeNumber(obj.height, 0)),
     jpeg_bytes: Math.floor(parseNonNegativeNumber(obj.jpeg_bytes, 0)),
+    ...(parsedCapSettings !== undefined ? { camera_settings: parsedCapSettings } : {}),
+    ...(parsedCapApplied !== undefined ? { camera_settings_applied: parsedCapApplied } : {}),
     image: typeof obj.image === 'string' ? obj.image : '',
   };
 }
@@ -928,6 +965,10 @@ export interface EvaluateCapabilitiesInput {
   handshake?: BrowserHandshakeState;
   freshThresholdMs?: number;
   staleThresholdMs?: number;
+  hasPendingManualCapture?: boolean;
+  hasPendingCameraConfig?: boolean;
+  hasUnsavedCameraDraft?: boolean;
+  cameraDraftValid?: boolean;
 }
 
 export function evaluateHardwareCapabilities({
@@ -940,6 +981,10 @@ export function evaluateHardwareCapabilities({
   handshake,
   freshThresholdMs = HEARTBEAT_FRESH_MS,
   staleThresholdMs = HEARTBEAT_DELAYED_MAX_MS,
+  hasPendingManualCapture = false,
+  hasPendingCameraConfig = false,
+  hasUnsavedCameraDraft = false,
+  cameraDraftValid = true,
 }: EvaluateCapabilitiesInput): HardwareCapabilities {
   if (!isFirebaseConfigured) {
     return {
@@ -953,6 +998,7 @@ export function evaluateHardwareCapabilities({
       heartbeatFresh: false,
       heartbeatDelayed: false,
       isOptimizedFirmware: false,
+      supportsCameraTuning: false,
       diagnosticsComplete: false,
       controlsReady: false,
       websiteLink: {
@@ -968,6 +1014,8 @@ export function evaluateHardwareCapabilities({
       canManualCapture: true,
       canProbeSweep: true,
       canCalibrate: false,
+      canApplyCameraConfig: false,
+      canTakeTestCapture: false,
       probeStartupFailed: false,
       cameraVerified: false,
       isHistoricalStale: false,
@@ -976,6 +1024,8 @@ export function evaluateHardwareCapabilities({
       captureDisableReason: null,
       probeSweepDisableReason: null,
       calibrationDisableReason: 'Calibration requires Firebase RTDB configuration.',
+      cameraConfigDisableReason: 'Camera tuning requires Firebase RTDB and camera-tuning-1.2 firmware.',
+      testCaptureDisableReason: 'Test capture requires Firebase RTDB and camera-tuning-1.2 firmware.',
     };
   }
 
@@ -1131,6 +1181,41 @@ export function evaluateHardwareCapabilities({
       'Calibration disabled: /live_status reading is stale or expired';
   }
 
+  const supportsCameraTuning = Boolean(health?.supportsCameraTuning);
+  let cameraConfigDisableReason: string | null = null;
+  if (!commandsUnlocked) {
+    cameraConfigDisableReason = lockReason;
+  } else if (!supportsCameraTuning) {
+    cameraConfigDisableReason = 'Camera tuning unavailable — install updated firmware';
+  } else if (!cameraDraftValid) {
+    cameraConfigDisableReason = 'Fix out-of-range or invalid camera draft settings before applying.';
+  } else if (hasPendingCameraConfig) {
+    cameraConfigDisableReason = 'Camera settings request already pending ESP32 confirmation.';
+  } else if (hasPendingManualCapture) {
+    cameraConfigDisableReason = 'Apply & Save disabled while a manual capture is outstanding.';
+  }
+  const canApplyCameraConfig = cameraConfigDisableReason === null;
+
+  let testCaptureDisableReason: string | null = null;
+  if (!commandsUnlocked) {
+    testCaptureDisableReason = lockReason;
+  } else if (!supportsCameraTuning) {
+    testCaptureDisableReason = 'Camera tuning unavailable — install updated firmware';
+  } else if (!healthSummary.cameraVerified) {
+    testCaptureDisableReason =
+      captureDisableReason ?? 'Take Test Capture disabled until camera verification passes.';
+  } else if (!health?.camera_config?.sensor_applied || !health.camera_config.settings_valid) {
+    testCaptureDisableReason =
+      'Take Test Capture disabled: ESP32 camera profile not verified on sensor.';
+  } else if (hasPendingCameraConfig) {
+    testCaptureDisableReason = 'Wait for pending Apply & Save settings request to finish first.';
+  } else if (hasPendingManualCapture) {
+    testCaptureDisableReason = 'A manual capture request is already in progress.';
+  } else if (hasUnsavedCameraDraft) {
+    testCaptureDisableReason = 'Apply & Save your unsaved draft changes before taking a test capture.';
+  }
+  const canTakeTestCapture = testCaptureDisableReason === null;
+
   return {
     status,
     statusLabel,
@@ -1142,6 +1227,7 @@ export function evaluateHardwareCapabilities({
     heartbeatFresh,
     heartbeatDelayed,
     isOptimizedFirmware,
+    supportsCameraTuning,
     diagnosticsComplete: healthSummary.diagnosticsComplete,
     controlsReady,
     websiteLink,
@@ -1150,6 +1236,8 @@ export function evaluateHardwareCapabilities({
     canManualCapture,
     canProbeSweep,
     canCalibrate,
+    canApplyCameraConfig,
+    canTakeTestCapture,
     probeStartupFailed: Boolean(
       health && health.isOptimizedFirmware && healthSummary.diagnosticsComplete && health.corrosion_sensor !== 'pass'
     ),
@@ -1161,6 +1249,8 @@ export function evaluateHardwareCapabilities({
     captureDisableReason,
     probeSweepDisableReason,
     calibrationDisableReason,
+    cameraConfigDisableReason,
+    testCaptureDisableReason,
   };
 }
 

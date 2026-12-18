@@ -25,6 +25,7 @@ import {
   computeEstimatedUptimeMs,
   formatUptimeDuration,
 } from '../utils/serialMonitor';
+import { formatCameraProfileSummaryLine } from '../utils/cameraTuning';
 
 interface SerialMonitorTabProps {
   health: DeviceHealthData | null;
@@ -157,6 +158,12 @@ export function SerialMonitorTab({
       }`
     : 'Unavailable';
 
+  const cameraProfileSummary = !health
+    ? 'Waiting for /device_health'
+    : !health.supportsCameraTuning
+      ? 'Unavailable (Requires camera-tuning-1.2 firmware)'
+      : formatCameraProfileSummaryLine(health.camera_config, freshness.isFresh);
+
   const corrosionSummary = health
     ? `Live: ${health.corrosion_live} · Startup: ${health.corrosion_sensor} (${health.probe_samples}/5 valid, ${health.attempts}/5 attempts)`
     : 'Unavailable';
@@ -252,6 +259,17 @@ export function SerialMonitorTab({
             : 'warn'
           : 'warn';
 
+  const cameraProfileTone: StatusTone =
+    !health
+      ? 'neutral'
+      : !health.supportsCameraTuning
+        ? 'neutral'
+        : !health.camera_config || !health.camera_config.settings_valid || !health.camera_config.sensor_applied
+          ? 'bad'
+          : !freshness.isFresh || !health.camera_config.persisted
+            ? 'warn'
+            : 'good';
+
   const corrosionTone: StatusTone =
     !health
       ? 'neutral'
@@ -329,6 +347,7 @@ export function SerialMonitorTab({
         tone: rttTone,
       },
       { label: 'Camera', value: cameraSummary, tone: cameraTone },
+      { label: 'Camera Profile', value: cameraProfileSummary, tone: cameraProfileTone },
       { label: 'Copper Corrosion Sensor', value: corrosionSummary, tone: corrosionTone },
       { label: 'Probe Resistance', value: probeResistanceDisplay, tone: resistanceTone },
       { label: 'Radar (RCWL-0516)', value: radarDisplay, tone: radarTone },
@@ -370,6 +389,8 @@ export function SerialMonitorTab({
       rttTone,
       cameraSummary,
       cameraTone,
+      cameraProfileSummary,
+      cameraProfileTone,
       corrosionSummary,
       corrosionTone,
       probeResistanceDisplay,
@@ -482,7 +503,11 @@ export function SerialMonitorTab({
                   isChanged
                     ? 'bg-sky-50 dark:bg-sky-950/40'
                     : 'bg-white dark:bg-[#111827]'
-                } ${idx === arr.length - 1 ? 'sm:col-span-2 lg:col-span-3' : ''}`}
+                } ${
+                  idx === arr.length - 1
+                    ? 'sm:col-span-1 lg:col-span-2'
+                    : ''
+                }`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <dt className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
@@ -683,12 +708,15 @@ export function SerialMonitorTab({
                 line.approxWallMs !== null
                   ? ` ~Approx ${formatTimestamp(line.approxWallMs).time}`
                   : '';
+              const isCameraLine = line.message.startsWith('[CAMERA]');
               const lineColor =
                 line.severity === 'error'
                   ? 'text-rose-400'
                   : line.severity === 'warning'
                     ? 'text-amber-300'
-                    : 'text-slate-200';
+                    : isCameraLine
+                      ? 'text-sky-300'
+                      : 'text-slate-200';
 
               return (
                 <div key={line.id} className="flex items-start gap-2 break-all">

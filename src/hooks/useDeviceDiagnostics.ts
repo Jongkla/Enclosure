@@ -64,6 +64,10 @@ interface InflightHandshakeTest {
 export interface UseDeviceDiagnosticsOptions {
   liveStatus: LiveStatusData | null;
   onSessionChange?: (newSessionId: string) => void;
+  hasPendingManualCapture?: boolean;
+  hasPendingCameraConfig?: boolean;
+  hasUnsavedCameraDraft?: boolean;
+  cameraDraftValid?: boolean;
 }
 
 export interface UseDeviceDiagnosticsResult {
@@ -92,6 +96,10 @@ export interface UseDeviceDiagnosticsResult {
 export function useDeviceDiagnostics({
   liveStatus,
   onSessionChange,
+  hasPendingManualCapture = false,
+  hasPendingCameraConfig = false,
+  hasUnsavedCameraDraft = false,
+  cameraDraftValid = true,
 }: UseDeviceDiagnosticsOptions): UseDeviceDiagnosticsResult {
   const [firebaseConnected, setFirebaseConnected] = useState(false);
   const [serverTimeOffsetMs, setServerTimeOffsetMs] = useState(0);
@@ -818,8 +826,23 @@ export function useDeviceDiagnostics({
         cameraDecodeStatus,
         serverNowMs,
         handshake,
+        hasPendingManualCapture,
+        hasPendingCameraConfig,
+        hasUnsavedCameraDraft,
+        cameraDraftValid,
       }),
-    [firebaseConnected, health, liveStatus, cameraDecodeStatus, serverNowMs, handshake]
+    [
+      firebaseConnected,
+      health,
+      liveStatus,
+      cameraDecodeStatus,
+      serverNowMs,
+      handshake,
+      hasPendingManualCapture,
+      hasPendingCameraConfig,
+      hasUnsavedCameraDraft,
+      cameraDraftValid,
+    ]
   );
 
   const toggleSerialPause = useCallback(() => {
